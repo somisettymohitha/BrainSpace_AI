@@ -1,4 +1,3 @@
-import DocumentUploader from "./components/DocumentUploader";
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import {
   AlertCircle,
@@ -14,6 +13,7 @@ import {
   Lightbulb,
   Loader2,
   NotebookPen,
+  Pencil,
   Plus,
   RefreshCw,
   Search,
@@ -34,6 +34,14 @@ const NAV_ITEMS = [
   { id: 'assistant', label: 'AI Assistant', icon: Bot },
   { id: 'saved', label: 'Saved Insights', icon: Bookmark },
   { id: 'settings', label: 'Settings', icon: Settings2 },
+]
+
+const DEFAULT_CATEGORIES = [
+  'AI Concepts',
+  'Architecture',
+  'Backend',
+  'Frontend',
+  'Productivity',
 ]
 
 const INITIAL_MESSAGES = [
@@ -58,6 +66,7 @@ export default function App() {
   const [activeTab, setActiveTab] = useState('dashboard')
   const [notes, setNotes] = useState([])
   const [searchQuery, setSearchQuery] = useState('')
+  const [selectedCategory, setSelectedCategory] = useState('All')
 
   const [loadingNotes, setLoadingNotes] = useState(true)
   const [backendStatus, setBackendStatus] = useState('checking')
@@ -65,6 +74,7 @@ export default function App() {
   const [apiError, setApiError] = useState('')
 
   const [showModal, setShowModal] = useState(false)
+  const [editingNote, setEditingNote] = useState(null)
   const [newTitle, setNewTitle] = useState('')
   const [newCategory, setNewCategory] = useState('AI Concepts')
   const [newTags, setNewTags] = useState('')
@@ -119,11 +129,31 @@ export default function App() {
     loadWorkspace()
   }, [loadWorkspace])
 
+  const availableCategories = useMemo(
+    () => ['All', ...new Set(notes.map((n) => n.category))],
+    [notes]
+  )
+
+  const activeCategory = availableCategories.includes(selectedCategory)
+    ? selectedCategory
+    : 'All'
+
+  const modalCategories = useMemo(() => {
+    if (editingNote && !DEFAULT_CATEGORIES.includes(editingNote.category)) {
+      return [editingNote.category, ...DEFAULT_CATEGORIES]
+    }
+    return DEFAULT_CATEGORIES
+  }, [editingNote])
+
   const filteredNotes = useMemo(() => {
     const query = searchQuery.trim().toLowerCase()
+    const applyCategoryFilter =
+      (activeTab === 'knowledge' || activeTab === 'saved') &&
+      activeCategory !== 'All'
+
     return notes.filter((note) => {
-      const matchesTab = activeTab === 'saved' ? note.saved : true
-      if (!matchesTab) return false
+      if (activeTab === 'saved' && !note.saved) return false
+      if (applyCategoryFilter && note.category !== activeCategory) return false
       if (!query) return true
       return (
         note.title.toLowerCase().includes(query) ||
@@ -132,10 +162,52 @@ export default function App() {
         note.tags.some((tag) => tag.toLowerCase().includes(query))
       )
     })
-  }, [notes, searchQuery, activeTab])
+  }, [notes, searchQuery, activeTab, activeCategory])
 
   const savedCount = notes.filter((n) => n.saved).length
   const categoriesCount = new Set(notes.map((n) => n.category)).size
+
+  function openCreateModal() {
+    setEditingNote(null)
+    setNewTitle('')
+    setNewCategory('AI Concepts')
+    setNewTags('')
+    setNewSummary('')
+    setModalError('')
+    setShowModal(true)
+  }
+
+  function openEditModal(note) {
+    setEditingNote(note)
+    setNewTitle(note.title)
+    setNewCategory(note.category)
+    setNewTags(note.tags.join(', '))
+    setNewSummary(note.summary)
+    setModalError('')
+    setShowModal(true)
+  }
+
+  function openSaveFromChat(msg, index) {
+    const prevMsg = messages[index - 1]
+    const rawTitle =
+      prevMsg?.role === 'user' ? prevMsg.text.trim() : 'AI Insight'
+    const title =
+      rawTitle.length > 60 ? `${rawTitle.slice(0, 57)}...` : rawTitle
+
+    setEditingNote(null)
+    setNewTitle(title)
+    setNewCategory('AI Concepts')
+    setNewTags('AI, Gemini')
+    setNewSummary(msg.text)
+    setModalError('')
+    setShowModal(true)
+  }
+
+  function closeModal() {
+    setShowModal(false)
+    setEditingNote(null)
+    setModalError('')
+  }
 
   async function handleToggleSave(id) {
     setApiError('')
@@ -169,7 +241,7 @@ export default function App() {
     }
   }
 
-  async function handleAddNote(event) {
+  async function handleSaveNote(event) {
     event.preventDefault()
     if (!newTitle.trim() || !newSummary.trim()) return
 
@@ -181,32 +253,48 @@ export default function App() {
       .map((t) => t.trim())
       .filter(Boolean)
 
+    const isEditing = Boolean(editingNote)
+    const url = isEditing ? `/api/notes/${editingNote.id}` : '/api/notes'
+    const method = isEditing ? 'PUT' : 'POST'
+
     try {
-      const res = await fetch('/api/notes', {
-        method: 'POST',
+      const res = await fetch(url, {
+        method,
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           title: newTitle.trim(),
           category: newCategory,
           tags: parsedTags,
           summary: newSummary.trim(),
-          saved: false,
+          saved: isEditing ? editingNote.saved : false,
         }),
       })
 
       if (!res.ok) {
-        throw new Error(await parseError(res, 'Could not save note.'))
+        throw new Error(
+          await parseError(
+            res,
+            isEditing ? 'Could not update note.' : 'Could not save note.'
+          )
+        )
       }
 
-      const created = await res.json()
-      setNotes((prev) => [created, ...prev])
+      const savedNote = await res.json()
+      if (isEditing) {
+        setNotes((prev) =>
+          prev.map((note) => (note.id === editingNote.id ? savedNote : note))
+        )
+      } else {
+        setNotes((prev) => [savedNote, ...prev])
+      }
+
       setBackendStatus('online')
-      setNewTitle('')
-      setNewTags('')
-      setNewSummary('')
-      setShowModal(false)
+      closeModal()
     } catch (error) {
-      setModalError(error?.message || 'Could not save note.')
+      setModalError(
+        error?.message ||
+          (isEditing ? 'Could not update note.' : 'Could not save note.')
+      )
     } finally {
       setSavingNote(false)
     }
@@ -275,6 +363,14 @@ export default function App() {
             <div className="flex items-center gap-1">
               <button
                 type="button"
+                aria-label={`Edit ${note.title}`}
+                onClick={() => openEditModal(note)}
+                className="p-1 rounded-lg text-slate-500 hover:text-indigo-300 hover:bg-indigo-500/10 transition-colors cursor-pointer"
+              >
+                <Pencil className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
                 aria-label={`Toggle bookmark for ${note.title}`}
                 onClick={() => handleToggleSave(note.id)}
                 className={`p-1 rounded-lg transition-colors cursor-pointer ${
@@ -299,7 +395,7 @@ export default function App() {
           <h4 className="font-semibold text-slate-100 text-sm mb-1.5">
             {note.title}
           </h4>
-          <p className="text-xs text-slate-400 leading-relaxed">
+          <p className="text-xs text-slate-400 leading-relaxed whitespace-pre-line">
             {note.summary}
           </p>
         </div>
@@ -432,10 +528,7 @@ export default function App() {
 
             <button
               type="button"
-              onClick={() => {
-                setModalError('')
-                setShowModal(true)
-              }}
+              onClick={openCreateModal}
               className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 px-3.5 py-2 text-sm font-medium text-white transition-colors shrink-0 cursor-pointer"
             >
               <Plus className="w-4 h-4" />
@@ -472,7 +565,9 @@ export default function App() {
                 <p className="text-2xl font-semibold text-white">
                   {notes.length}
                 </p>
-                <p className="text-xs text-slate-500 mt-1">Stored in SQLite</p>
+                <p className="text-xs text-slate-500 mt-1">
+                  {backendInfo?.documents_count ?? 0} document(s) indexed
+                </p>
               </div>
 
               <div className="rounded-2xl border border-slate-800 bg-slate-900/60 p-4">
@@ -544,290 +639,4 @@ export default function App() {
 
               <div className="rounded-2xl border border-slate-800 bg-slate-900/60 p-5 flex flex-col justify-between">
                 <div>
-                  <div className="flex items-center gap-2 text-sm font-semibold text-white mb-2">
-                    <Target className="w-4 h-4 text-indigo-400" />
-                    <span>Next Build Milestones</span>
-                  </div>
-                  <p className="text-xs text-slate-400 mb-4 leading-relaxed">
-                    Your full-stack MVP is wired up. Next upgrades when you are ready:
-                  </p>
-                  <ul className="space-y-3 text-xs text-slate-300">
-                    <li className="flex items-start gap-2.5">
-                      <span className="mt-1 w-2 h-2 rounded-full bg-emerald-400 shrink-0" />
-                      <span>Vite 8 + React + Tailwind v4 frontend ready</span>
-                    </li>
-                    <li className="flex items-start gap-2.5">
-                      <span
-                        className={`mt-1 w-2 h-2 rounded-full shrink-0 ${
-                          backendStatus === 'online'
-                            ? 'bg-emerald-400'
-                            : 'bg-amber-400'
-                        }`}
-                      />
-                      <span>FastAPI + SQLite CRUD API ({statusLabel})</span>
-                    </li>
-                    <li className="flex items-start gap-2.5">
-                      <span
-                        className={`mt-1 w-2 h-2 rounded-full shrink-0 ${
-                          backendInfo?.ai_enabled
-                            ? 'bg-emerald-400'
-                            : 'bg-indigo-400'
-                        }`}
-                      />
-                      <span>
-                        Gemini AI chat ({backendInfo?.ai_enabled ? 'active' : 'fallback'})
-                      </span>
-                    </li>
-                    <li className="flex items-start gap-2.5">
-                      <span className="mt-1 w-2 h-2 rounded-full bg-indigo-400 shrink-0" />
-                      <span>PDF/TXT/MD document upload wired in</span>
-                    </li>
-                  </ul>
-                </div>
-
-                <button
-                  type="button"
-                  onClick={() => setActiveTab('assistant')}
-                  className="mt-6 w-full inline-flex items-center justify-center gap-2 rounded-xl border border-indigo-500/30 bg-indigo-500/15 hover:bg-indigo-500/25 px-4 py-2.5 text-sm font-medium text-indigo-200 transition-colors cursor-pointer"
-                >
-                  <Bot className="w-4 h-4" />
-                  <span>Open AI Assistant</span>
-                </button>
-              </div>
-            </section>
-          </div>
-        )}
-
-        {/* Knowledge Base / Saved Insights */}
-        {(activeTab === 'knowledge' || activeTab === 'saved') && (
-          <section className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
-            {loadingNotes ? (
-              <div className="col-span-full rounded-2xl border border-slate-800 bg-slate-900/40 p-10 flex items-center justify-center gap-2 text-sm text-slate-400">
-                <Loader2 className="w-4 h-4 animate-spin text-indigo-400" />
-                <span>Loading notes...</span>
-              </div>
-            ) : filteredNotes.length === 0 ? (
-              <div className="col-span-full rounded-2xl border border-slate-800 bg-slate-900/40 p-10 text-center">
-                <p className="text-sm text-slate-400">
-                  No matching notes found. Try clearing your search or adding a new note.
-                </p>
-              </div>
-            ) : (
-              filteredNotes.map(renderNoteCard)
-            )}
-          </section>
-        )}
-
-        {/* Documents Upload */}
-        {activeTab === 'documents' && (
-          <section className="max-w-3xl rounded-2xl border border-slate-800 bg-slate-900/60 p-6 space-y-4">
-            <p className="text-sm text-slate-400">
-              Upload PDF, TXT, or Markdown files to chunk, store in SQLite, and query them with AI Assistant.
-            </p>
-            <DocumentUploader />
-          </section>
-        )}
-
-        {/* AI Assistant */}
-        {activeTab === 'assistant' && (
-          <section className="max-w-3xl rounded-2xl border border-slate-800 bg-slate-900/60 flex flex-col h-[68vh]">
-            <div className="flex items-center gap-2.5 px-5 py-3.5 border-b border-slate-800">
-              <div className="w-8 h-8 rounded-lg bg-indigo-500/20 text-indigo-300 flex items-center justify-center">
-                <Bot className="w-4 h-4" />
-              </div>
-              <div>
-                <h3 className="text-sm font-semibold text-white">
-                  BrainSpace Assistant
-                </h3>
-                <p className="text-xs text-slate-400">{aiSubtitle}</p>
-              </div>
-            </div>
-
-            <div className="flex-1 overflow-y-auto p-5 space-y-4">
-              {messages.map((msg) => (
-                <div
-                  key={msg.id}
-                  className={`flex ${
-                    msg.role === 'user' ? 'justify-end' : 'justify-start'
-                  }`}
-                >
-                  <div
-                    className={`max-w-[85%] rounded-2xl px-4 py-2.5 text-sm leading-relaxed whitespace-pre-line ${
-                      msg.role === 'user'
-                        ? 'bg-indigo-600 text-white'
-                        : msg.isError
-                          ? 'bg-rose-500/15 text-rose-200 border border-rose-500/30'
-                          : 'bg-slate-800/90 text-slate-200 border border-slate-700/70'
-                    }`}
-                  >
-                    <p>{msg.text}</p>
-                    {msg.sources && msg.sources.length > 0 && (
-                      <div className="mt-2.5 pt-2 border-t border-slate-700/80 flex flex-wrap gap-1.5">
-                        {msg.sources.map((src) => (
-                          <span
-                            key={`${src.type || 'src'}-${src.id}`}
-                            className="text-[11px] px-2 py-0.5 rounded-md bg-slate-900/90 text-indigo-300 border border-indigo-500/20"
-                          >
-                            {src.type === 'document' ? 'Doc' : 'Source'}: {src.title}
-                          </span>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                </div>
-              ))}
-
-              {chatLoading && (
-                <div className="flex justify-start">
-                  <div className="rounded-2xl px-4 py-2.5 text-sm bg-slate-800/90 text-slate-300 border border-slate-700/70 flex items-center gap-2">
-                    <Loader2 className="w-4 h-4 animate-spin text-indigo-400" />
-                    <span>Searching your notes and documents...</span>
-                  </div>
-                </div>
-              )}
-            </div>
-
-            <form
-              onSubmit={handleSendMessage}
-              className="p-4 border-t border-slate-800 flex items-center gap-2.5"
-            >
-              <input
-                type="text"
-                disabled={chatLoading}
-                value={chatInput}
-                onChange={(e) => setChatInput(e.target.value)}
-                placeholder="Ask about your notes or uploaded files..."
-                className="flex-1 rounded-xl border border-slate-700 bg-slate-950/70 px-3.5 py-2.5 text-sm text-slate-100 placeholder:text-slate-500 focus:border-indigo-500/60 focus:outline-hidden disabled:opacity-60"
-              />
-              <button
-                type="submit"
-                disabled={chatLoading}
-                aria-label="Send message"
-                className="rounded-xl bg-indigo-600 hover:bg-indigo-500 p-2.5 text-white transition-colors disabled:opacity-60 cursor-pointer"
-              >
-                <Send className="w-4 h-4" />
-              </button>
-            </form>
-          </section>
-        )}
-
-        {/* Settings */}
-        {activeTab === 'settings' && (
-          <section className="max-w-2xl rounded-2xl border border-slate-800 bg-slate-900/60 p-6 space-y-4">
-            <div className="flex items-center justify-between gap-4">
-              <h3 className="text-base font-semibold text-white">
-                Environment &amp; API Configuration
-              </h3>
-              <button
-                type="button"
-                onClick={loadWorkspace}
-                className="inline-flex items-center gap-1.5 rounded-xl border border-slate-700 hover:bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-200 cursor-pointer"
-              >
-                <RefreshCw className={`w-3.5 h-3.5 ${loadingNotes ? 'animate-spin' : ''}`} />
-                <span>Test Connection</span>
-              </button>
-            </div>
-            <div className="rounded-xl border border-slate-800 bg-slate-950 p-4 text-xs font-mono text-slate-300 space-y-1.5">
-              <p>Frontend: http://localhost:5173</p>
-              <p>Backend Proxy: /api → http://127.0.0.1:8000</p>
-              <p>
-                Status:{' '}
-                <span className={statusColor}>{statusLabel}</span>
-              </p>
-              {backendInfo && (
-                <>
-                  <p>Service: {backendInfo.service}</p>
-                  <p>Notes in DB: {backendInfo.notes_count}</p>
-                  <p>Documents in DB: {backendInfo.documents_count ?? 0}</p>
-                  <p>AI Model: {backendInfo.ai_model}</p>
-                </>
-              )}
-            </div>
-          </section>
-        )}
-      </main>
-
-      {/* New Note Modal */}
-      {showModal && (
-        <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="w-full max-w-md rounded-2xl border border-slate-800 bg-slate-950 p-6">
-            <div className="flex items-center justify-between mb-4">
-              <h3 className="text-base font-semibold text-white">
-                Create New Note
-              </h3>
-              <button
-                type="button"
-                aria-label="Close modal"
-                onClick={() => setShowModal(false)}
-                className="text-slate-400 hover:text-white p-1 cursor-pointer"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            {modalError && (
-              <div className="mb-4 rounded-xl border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">
-                {modalError}
-              </div>
-            )}
-
-            <form onSubmit={handleAddNote} className="space-y-4">
-              <div>
-                <label className="block text-xs font-medium text-slate-300 mb-1.5">
-                  Title
-                </label>
-                <input
-                  type="text"
-                  required
-                  value={newTitle}
-                  onChange={(e) => setNewTitle(e.target.value)}
-                  placeholder="e.g., API Security Notes"
-                  className="w-full rounded-xl border border-slate-800 bg-slate-900 px-3 py-2 text-sm text-slate-100 focus:border-indigo-500/60 focus:outline-hidden"
-                />
-              </div>
-
-              <div>
-                <label className="block text-xs font-medium text-slate-300 mb-1.5">
-                  Category
-                </label>
-                <select
-                  value={newCategory}
-                  onChange={(e) => setNewCategory(e.target.value)}
-                  className="w-full rounded-xl border border-slate-800 bg-slate-900 px-3 py-2 text-sm text-slate-100 focus:border-indigo-500/60 focus:outline-hidden"
-                >
-                  <option>AI Concepts</option>
-                  <option>Architecture</option>
-                  <option>Backend</option>
-                  <option>Frontend</option>
-                  <option>Productivity</option>
-                </select>
-              </div>
-
-              <div>
-                <label className="block text-xs font-medium text-slate-300 mb-1.5">
-                  Tags (comma-separated)
-                </label>
-                <input
-                  type="text"
-                  value={newTags}
-                  onChange={(e) => setNewTags(e.target.value)}
-                  placeholder="e.g., Python, Auth, JWT"
-                  className="w-full rounded-xl border border-slate-800 bg-slate-900 px-3 py-2 text-sm text-slate-100 focus:border-indigo-500/60 focus:outline-hidden"
-                />
-              </div>
-
-              <div>
-                <label className="block text-xs font-medium text-slate-300 mb-1.5">
-                  Summary / Content
-                </label>
-                <textarea
-                  required
-                  rows="3"
-                  value={newSummary}
-                  onChange={(e) => setNewSummary(e.target.value)}
-                  placeholder="Write the key points you want to remember..."
-                  className="w-full rounded-xl border border-slate-800 bg-slate-900 px-3 py-2 text-sm text-slate-100 focus:border-indigo-500/60 focus:outline-hidden"
-                />
-              </div>
-
-              <div className="flex justify-end
+                  <div className="flex items-center gap-

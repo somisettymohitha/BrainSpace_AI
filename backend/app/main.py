@@ -128,6 +128,26 @@ def row_to_document(row: sqlite3.Row) -> dict:
     }
 
 
+def prepare_note_fields(
+    title: str,
+    category: str,
+    tags: list[str],
+    summary: str,
+) -> tuple[str, str, list[str], str]:
+    clean_title = title.strip()
+    clean_category = category.strip()
+    clean_summary = summary.strip()
+
+    if not clean_title or not clean_category or not clean_summary:
+        raise HTTPException(
+            status_code=400,
+            detail="Title, category, and summary cannot be blank.",
+        )
+
+    cleaned_tags = [t.strip() for t in tags if t.strip()] or ["Note"]
+    return clean_title, clean_category, cleaned_tags, clean_summary
+
+
 def extract_tokens(prompt: str) -> set[str]:
     return {
         tok
@@ -273,7 +293,10 @@ def score_sources(
                             f"(Passage {chunk['chunk_index'] + 1})\n"
                             f"Content: {chunk['content']}"
                         ),
-                        "snippet": chunk["content"][:280] + ("..." if len(chunk["content"]) > 280 else ""),
+                        "snippet": (
+                            chunk["content"][:280]
+                            + ("..." if len(chunk["content"]) > 280 else "")
+                        ),
                     },
                 )
             )
@@ -388,6 +411,14 @@ class NoteCreate(BaseModel):
     saved: bool = False
 
 
+class NoteUpdate(BaseModel):
+    title: str = Field(..., min_length=1, max_length=200)
+    category: str = Field(default="AI Concepts", min_length=1, max_length=80)
+    tags: list[str] = Field(default_factory=list)
+    summary: str = Field(..., min_length=1)
+    saved: Optional[bool] = None
+
+
 class ChatRequest(BaseModel):
     message: str = Field(..., min_length=1)
 
@@ -447,20 +478,12 @@ def list_notes(
 
 @app.post("/api/notes", status_code=201)
 def create_note(payload: NoteCreate):
-    title = payload.title.strip()
-    category = payload.category.strip()
-    summary = payload.summary.strip()
-
-    if not title or not category or not summary:
-        raise HTTPException(
-            status_code=400,
-            detail="Title, category, and summary cannot be blank.",
-        )
-
-    cleaned_tags = [t.strip() for t in payload.tags if t.strip()]
-    if not cleaned_tags:
-        cleaned_tags = ["Note"]
-
+    title, category, cleaned_tags, summary = prepare_note_fields(
+        payload.title,
+        payload.category,
+        payload.tags,
+        payload.summary,
+    )
     updated = datetime.now().strftime("%Y-%m-%d %H:%M")
 
     with closing(get_connection()) as conn:
@@ -484,6 +507,48 @@ def create_note(payload: NoteCreate):
         ).fetchone()
 
     return row_to_note(row)
+
+
+@app.put("/api/notes/{note_id}")
+def update_note(note_id: int, payload: NoteUpdate):
+    title, category, cleaned_tags, summary = prepare_note_fields(
+        payload.title,
+        payload.category,
+        payload.tags,
+        payload.summary,
+    )
+    updated = datetime.now().strftime("%Y-%m-%d %H:%M")
+
+    with closing(get_connection()) as conn:
+        row = conn.execute(
+            "SELECT * FROM notes WHERE id = ?", (note_id,)
+        ).fetchone()
+        if row is None:
+            raise HTTPException(status_code=404, detail="Note not found")
+
+        new_saved = int(payload.saved) if payload.saved is not None else row["saved"]
+        conn.execute(
+            """
+            UPDATE notes
+            SET title = ?, category = ?, tags = ?, updated = ?, saved = ?, summary = ?
+            WHERE id = ?
+            """,
+            (
+                title,
+                category,
+                json.dumps(cleaned_tags),
+                updated,
+                new_saved,
+                summary,
+                note_id,
+            ),
+        )
+        conn.commit()
+        updated_row = conn.execute(
+            "SELECT * FROM notes WHERE id = ?", (note_id,)
+        ).fetchone()
+
+    return row_to_note(updated_row)
 
 
 @app.patch("/api/notes/{note_id}/bookmark")
@@ -532,7 +597,10 @@ async def upload_document(file: UploadFile = File(...)):
     chunks = chunk_text(text)
 
     if not chunks:
-        raise HTTPException(status_code=400, detail="Could not split document into text chunks.")
+        raise HTTPException(
+            status_code=400,
+            detail="Could not split document into text chunks.",
+        )
 
     uploaded = datetime.now().strftime("%Y-%m-%d %H:%M")
 
@@ -553,7 +621,9 @@ async def upload_document(file: UploadFile = File(...)):
             [(doc_id, idx, piece) for idx, piece in enumerate(chunks)],
         )
         conn.commit()
-        row = conn.execute("SELECT * FROM documents WHERE id = ?", (doc_id,)).fetchone()
+        row = conn.execute(
+            "SELECT * FROM documents WHERE id = ?", (doc_id,)
+        ).fetchone()
 
     return row_to_document(row)
 
