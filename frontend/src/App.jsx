@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertCircle,
   BookOpen,
@@ -12,6 +12,8 @@ import {
   LayoutDashboard,
   Lightbulb,
   Loader2,
+  MessageSquare,
+  MessageSquarePlus,
   NotebookPen,
   Pencil,
   Plus,
@@ -19,6 +21,7 @@ import {
   Search,
   Send,
   Settings2,
+  Sparkles,
   Target,
   Trash2,
   Upload,
@@ -44,13 +47,11 @@ const DEFAULT_CATEGORIES = [
   'Productivity',
 ]
 
-const INITIAL_MESSAGES = [
-  {
-    id: 1,
-    role: 'assistant',
-    text: 'BrainSpace AI Assistant is connected to your FastAPI backend. Ask about any saved note or uploaded document (like "RAG", "FastAPI", or "summarize my notes").',
-    sources: [],
-  },
+const STARTER_PROMPTS = [
+  'Summarize my saved notes and uploaded documents',
+  'Create 5 multiple-choice quiz questions from my workspace',
+  'Generate concise flashcards for the key concepts I saved',
+  'What connections exist across my notes?',
 ]
 
 async function parseError(response, fallback) {
@@ -62,9 +63,130 @@ async function parseError(response, fallback) {
   }
 }
 
+// Lightweight safe JSX Markdown renderer (no extra packages needed)
+function renderInline(text, keyPrefix) {
+  const parts = text.split(/(\*\*[^*]+\*\*|`[^`]+`)/g)
+  return parts.map((part, idx) => {
+    if (part.startsWith('**') && part.endsWith('**')) {
+      return (
+        <strong key={`${keyPrefix}-${idx}`} className="font-semibold text-white">
+          {part.slice(2, -2)}
+        </strong>
+      )
+    }
+    if (part.startsWith('`') && part.endsWith('`')) {
+      return (
+        <code
+          key={`${keyPrefix}-${idx}`}
+          className="rounded bg-slate-950/80 px-1.5 py-0.5 text-[12px] font-mono text-indigo-200 border border-slate-700/70"
+        >
+          {part.slice(1, -1)}
+        </code>
+      )
+    }
+    return part
+  })
+}
+
+function FormattedMessage({ text }) {
+  const segments = String(text || '').split(/(```[\s\S]*?```)/g)
+
+  return (
+    <div className="space-y-2 text-sm leading-relaxed">
+      {segments.map((segment, segIdx) => {
+        if (segment.startsWith('```') && segment.endsWith('```')) {
+          const inner = segment.slice(3, -3).replace(/^[a-zA-Z0-9_-]*\n/, '')
+          return (
+            <pre
+              key={`code-${segIdx}`}
+              className="overflow-x-auto rounded-xl border border-slate-700/70 bg-slate-950/90 p-3 text-xs font-mono text-slate-200"
+            >
+              <code>{inner.trimEnd()}</code>
+            </pre>
+          )
+        }
+
+        const lines = segment.split('\n')
+        const blocks = []
+        let listItems = []
+        let listType = null
+
+        const flushList = (key) => {
+          if (!listItems.length) return
+          const Tag = listType === 'ol' ? 'ol' : 'ul'
+          blocks.push(
+            <Tag
+              key={key}
+              className={`space-y-1 pl-5 ${
+                listType === 'ol' ? 'list-decimal' : 'list-disc'
+              }`}
+            >
+              {listItems.map((item, idx) => (
+                <li key={idx}>{renderInline(item, `${key}-${idx}`)}</li>
+              ))}
+            </Tag>
+          )
+          listItems = []
+          listType = null
+        }
+
+        lines.forEach((rawLine, lineIdx) => {
+          const line = rawLine.trim()
+          if (!line) {
+            flushList(`list-${segIdx}-${lineIdx}`)
+            return
+          }
+
+          const bulletMatch = line.match(/^[-*]\s+(.*)$/)
+          const numMatch = line.match(/^\d+\.\s+(.*)$/)
+
+          if (bulletMatch) {
+            if (listType && listType !== 'ul') flushList(`list-${segIdx}-${lineIdx}-sw`)
+            listType = 'ul'
+            listItems.push(bulletMatch[1])
+            return
+          }
+
+          if (numMatch) {
+            if (listType && listType !== 'ol') flushList(`list-${segIdx}-${lineIdx}-sw`)
+            listType = 'ol'
+            listItems.push(numMatch[1])
+            return
+          }
+
+          flushList(`list-${segIdx}-${lineIdx}`)
+
+          const headingMatch = line.match(/^(#{1,3})\s+(.*)$/)
+          if (headingMatch) {
+            blocks.push(
+              <h4
+                key={`h-${segIdx}-${lineIdx}`}
+                className="font-semibold text-white pt-1"
+              >
+                {renderInline(headingMatch[2], `h-${segIdx}-${lineIdx}`)}
+              </h4>
+            )
+            return
+          }
+
+          blocks.push(
+            <p key={`p-${segIdx}-${lineIdx}`}>
+              {renderInline(line, `p-${segIdx}-${lineIdx}`)}
+            </p>
+          )
+        })
+
+        flushList(`list-${segIdx}-end`)
+        return <div key={`seg-${segIdx}`} className="space-y-2">{blocks}</div>
+      })}
+    </div>
+  )
+}
+
 export default function App() {
   const [activeTab, setActiveTab] = useState('dashboard')
   const [notes, setNotes] = useState([])
+  const [documents, setDocuments] = useState([])
   const [searchQuery, setSearchQuery] = useState('')
   const [selectedCategory, setSelectedCategory] = useState('All')
 
@@ -83,9 +205,18 @@ export default function App() {
   const [modalError, setModalError] = useState('')
   const [deletingId, setDeletingId] = useState(null)
 
-  const [messages, setMessages] = useState(INITIAL_MESSAGES)
+  const [sessions, setSessions] = useState([])
+  const [activeSessionId, setActiveSessionId] = useState(null)
+  const [messages, setMessages] = useState([])
+  const [chatScope, setChatScope] = useState('all')
   const [chatInput, setChatInput] = useState('')
   const [chatLoading, setChatLoading] = useState(false)
+  const [loadingSession, setLoadingSession] = useState(false)
+
+  const [reindexing, setReindexing] = useState(false)
+  const [reindexStatus, setReindexStatus] = useState(null)
+
+  const chatEndRef = useRef(null)
 
   const loadWorkspace = useCallback(async () => {
     setLoadingNotes(true)
@@ -93,9 +224,11 @@ export default function App() {
     setApiError('')
 
     try {
-      const [healthRes, notesRes] = await Promise.all([
+      const [healthRes, notesRes, docsRes, sessionsRes] = await Promise.all([
         fetch('/api/health'),
         fetch('/api/notes'),
+        fetch('/api/documents'),
+        fetch('/api/chat/sessions'),
       ])
 
       if (!healthRes.ok) {
@@ -112,6 +245,14 @@ export default function App() {
 
       setBackendInfo(healthData)
       setNotes(Array.isArray(notesData) ? notesData : [])
+      if (docsRes.ok) {
+        const docsData = await docsRes.json()
+        setDocuments(Array.isArray(docsData) ? docsData : [])
+      }
+      if (sessionsRes.ok) {
+        const sessData = await sessionsRes.json()
+        setSessions(Array.isArray(sessData) ? sessData : [])
+      }
       setBackendStatus('online')
     } catch (error) {
       setBackendStatus('offline')
@@ -125,9 +266,40 @@ export default function App() {
     }
   }, [])
 
+  const refreshAssistantMeta = useCallback(async () => {
+    try {
+      const [docsRes, sessionsRes] = await Promise.all([
+        fetch('/api/documents'),
+        fetch('/api/chat/sessions'),
+      ])
+      if (docsRes.ok) {
+        const docsData = await docsRes.json()
+        setDocuments(Array.isArray(docsData) ? docsData : [])
+      }
+      if (sessionsRes.ok) {
+        const sessData = await sessionsRes.json()
+        setSessions(Array.isArray(sessData) ? sessData : [])
+      }
+    } catch {
+      // Main workspace banner handles offline status
+    }
+  }, [])
+
   useEffect(() => {
     loadWorkspace()
   }, [loadWorkspace])
+
+  useEffect(() => {
+    if (activeTab === 'assistant') {
+      refreshAssistantMeta()
+    }
+  }, [activeTab, refreshAssistantMeta])
+
+  useEffect(() => {
+    if (activeTab === 'assistant') {
+      chatEndRef.current?.scrollIntoView({ behavior: 'smooth' })
+    }
+  }, [messages, chatLoading, activeTab])
 
   const availableCategories = useMemo(
     () => ['All', ...new Set(notes.map((n) => n.category))],
@@ -300,21 +472,79 @@ export default function App() {
     }
   }
 
-  async function handleSendMessage(event) {
-    event.preventDefault()
-    const prompt = chatInput.trim()
+  async function handleSelectSession(sessionId) {
+    setActiveSessionId(sessionId)
+    setLoadingSession(true)
+    try {
+      const res = await fetch(`/api/chat/sessions/${sessionId}/messages`)
+      if (!res.ok) {
+        throw new Error(await parseError(res, 'Could not load chat thread.'))
+      }
+      const data = await res.json()
+      setMessages(Array.isArray(data) ? data : [])
+    } catch (error) {
+      setApiError(error?.message || 'Could not load chat thread.')
+    } finally {
+      setLoadingSession(false)
+    }
+  }
+
+  function handleNewChat() {
+    setActiveSessionId(null)
+    setMessages([])
+    setChatInput('')
+  }
+
+  async function handleDeleteSession(event, sessionId) {
+    event.stopPropagation()
+    try {
+      const res = await fetch(`/api/chat/sessions/${sessionId}`, {
+        method: 'DELETE',
+      })
+      if (!res.ok) {
+        throw new Error(await parseError(res, 'Could not delete chat session.'))
+      }
+      setSessions((prev) => prev.filter((s) => s.id !== sessionId))
+      if (activeSessionId === sessionId) {
+        setActiveSessionId(null)
+        setMessages([])
+      }
+    } catch (error) {
+      setApiError(error?.message || 'Could not delete chat session.')
+    }
+  }
+
+  async function sendPrompt(rawPrompt) {
+    const prompt = rawPrompt.trim()
     if (!prompt || chatLoading) return
 
-    const userMessage = { id: Date.now(), role: 'user', text: prompt }
-    setMessages((prev) => [...prev, userMessage])
+    const optimisticUser = {
+      id: `tmp-${Date.now()}`,
+      role: 'user',
+      text: prompt,
+      sources: [],
+    }
+    setMessages((prev) => [...prev, optimisticUser])
     setChatInput('')
     setChatLoading(true)
+
+    let scope = chatScope
+    let documentId = null
+    if (chatScope.startsWith('doc:')) {
+      scope = 'document'
+      documentId = Number(chatScope.replace('doc:', ''))
+    }
 
     try {
       const res = await fetch('/api/chat', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ message: prompt }),
+        body: JSON.stringify({
+          message: prompt,
+          session_id: activeSessionId,
+          scope,
+          document_id: documentId,
+        }),
       })
 
       if (!res.ok) {
@@ -322,20 +552,18 @@ export default function App() {
       }
 
       const data = await res.json()
+      setActiveSessionId(data.session_id)
       setMessages((prev) => [
-        ...prev,
-        {
-          id: Date.now() + 1,
-          role: 'assistant',
-          text: data.reply,
-          sources: Array.isArray(data.sources) ? data.sources : [],
-        },
+        ...prev.filter((m) => m.id !== optimisticUser.id),
+        data.user_message,
+        data.assistant_message,
       ])
+      refreshAssistantMeta()
     } catch (error) {
       setMessages((prev) => [
         ...prev,
         {
-          id: Date.now() + 1,
+          id: `err-${Date.now()}`,
           role: 'assistant',
           text:
             error?.message ||
@@ -349,6 +577,34 @@ export default function App() {
     }
   }
 
+  function handleSendMessage(event) {
+    event.preventDefault()
+    sendPrompt(chatInput)
+  }
+
+  async function handleReindex(force = false) {
+    setReindexing(true)
+    setReindexStatus(null)
+    try {
+      const res = await fetch(`/api/embeddings/reindex?force=${force}`, {
+        method: 'POST',
+      })
+      const data = await res.json()
+      if (!res.ok) throw new Error(data.detail || 'Re-indexing failed.')
+      setReindexStatus({
+        type: data.warning ? 'warning' : 'success',
+        text: data.warning
+          ? `Indexed ${data.notes_indexed} note(s) and ${data.chunks_indexed} chunk(s). Warning: ${data.warning}`
+          : `Indexed ${data.notes_indexed} note(s) and ${data.chunks_indexed} chunk(s) using ${data.embed_model}.`,
+      })
+      loadWorkspace()
+    } catch (error) {
+      setReindexStatus({ type: 'error', text: error.message })
+    } finally {
+      setReindexing(false)
+    }
+  }
+
   function renderNoteCard(note) {
     return (
       <article
@@ -357,9 +613,19 @@ export default function App() {
       >
         <div>
           <div className="flex items-start justify-between gap-2 mb-2">
-            <span className="text-xs font-medium px-2.5 py-0.5 rounded-full bg-indigo-500/15 text-indigo-300 border border-indigo-500/20">
-              {note.category}
-            </span>
+            <div className="flex items-center gap-1.5">
+              <span className="text-xs font-medium px-2.5 py-0.5 rounded-full bg-indigo-500/15 text-indigo-300 border border-indigo-500/20">
+                {note.category}
+              </span>
+              {note.has_embedding && (
+                <span
+                  title="Indexed for semantic vector search"
+                  className="inline-flex items-center text-emerald-400/90"
+                >
+                  <Sparkles className="w-3 h-3" />
+                </span>
+              )}
+            </div>
             <div className="flex items-center gap-1">
               <button
                 type="button"
@@ -434,8 +700,12 @@ export default function App() {
         : 'Checking...'
 
   const aiSubtitle = backendInfo?.ai_enabled
-    ? `Powered by ${backendInfo.ai_model} via POST /api/chat`
+    ? `Hybrid Semantic RAG · ${backendInfo.ai_model}`
     : 'Keyword fallback mode via POST /api/chat'
+
+  const embeddedNotes = backendInfo?.embedded_notes_count ?? 0
+  const embeddedChunks = backendInfo?.embedded_chunks_count ?? 0
+  const totalChunks = backendInfo?.chunks_count ?? 0
 
   return (
     <div className="min-h-screen bg-[#090d16] text-slate-100 flex flex-col md:flex-row">
@@ -484,7 +754,7 @@ export default function App() {
           <p className="text-xs text-slate-400 leading-relaxed">
             {backendStatus === 'online'
               ? backendInfo?.ai_enabled
-                ? `Synced with SQLite · ${backendInfo.ai_model}`
+                ? `${embeddedNotes}/${notes.length} notes · ${embeddedChunks}/${totalChunks} chunks indexed`
                 : 'Synced with FastAPI + SQLite (brainspace.db).'
               : backendStatus === 'offline'
                 ? 'Start uvicorn in backend/ to load live notes.'
@@ -501,7 +771,7 @@ export default function App() {
               {NAV_ITEMS.find((item) => item.id === activeTab)?.label}
             </h2>
             <p className="text-sm text-slate-400 mt-1">
-              Organize ideas, upload documents, and query your AI assistant.
+              Organize notes, index documents with embeddings, and chat with memory.
             </p>
           </div>
 
@@ -519,7 +789,7 @@ export default function App() {
 
             <button
               type="button"
-              aria-label="Refresh notes"
+              aria-label="Refresh workspace"
               onClick={loadWorkspace}
               className="rounded-xl border border-slate-800 bg-slate-900/80 hover:bg-slate-800 p-2 text-slate-300 transition-colors cursor-pointer"
             >
@@ -562,11 +832,9 @@ export default function App() {
                   <span>Total Notes</span>
                   <FileText className="w-4 h-4 text-indigo-400" />
                 </div>
-                <p className="text-2xl font-semibold text-white">
-                  {notes.length}
-                </p>
+                <p className="text-2xl font-semibold text-white">{notes.length}</p>
                 <p className="text-xs text-slate-500 mt-1">
-                  {backendInfo?.documents_count ?? 0} document(s) indexed
+                  {backendInfo?.documents_count ?? 0} doc(s) · {totalChunks} chunk(s)
                 </p>
               </div>
 
@@ -575,32 +843,34 @@ export default function App() {
                   <span>Saved Insights</span>
                   <Lightbulb className="w-4 h-4 text-amber-400" />
                 </div>
-                <p className="text-2xl font-semibold text-white">
-                  {savedCount}
-                </p>
+                <p className="text-2xl font-semibold text-white">{savedCount}</p>
                 <p className="text-xs text-slate-500 mt-1">Bookmarked for recall</p>
               </div>
 
               <div className="rounded-2xl border border-slate-800 bg-slate-900/60 p-4">
                 <div className="flex items-center justify-between text-slate-400 text-xs font-medium mb-3">
-                  <span>Topics</span>
-                  <Layers className="w-4 h-4 text-cyan-400" />
+                  <span>Vector Index</span>
+                  <Sparkles className="w-4 h-4 text-emerald-400" />
                 </div>
                 <p className="text-2xl font-semibold text-white">
-                  {categoriesCount}
+                  {embeddedNotes + embeddedChunks}
                 </p>
-                <p className="text-xs text-slate-500 mt-1">Active categories</p>
+                <p className="text-xs text-slate-500 mt-1">
+                  of {notes.length + totalChunks} items embedded
+                </p>
               </div>
 
               <div className="rounded-2xl border border-slate-800 bg-slate-900/60 p-4">
                 <div className="flex items-center justify-between text-slate-400 text-xs font-medium mb-3">
-                  <span>Backend Status</span>
+                  <span>Chat Threads</span>
                   <Database className={`w-4 h-4 ${statusColor}`} />
                 </div>
-                <p className={`text-2xl font-semibold ${statusColor}`}>
-                  {statusLabel}
+                <p className="text-2xl font-semibold text-white">
+                  {sessions.length}
                 </p>
-                <p className="text-xs text-slate-500 mt-1">FastAPI /api proxy</p>
+                <p className="text-xs text-slate-500 mt-1">
+                  {categoriesCount} topic categories
+                </p>
               </div>
             </section>
 
@@ -639,4 +909,517 @@ export default function App() {
 
               <div className="rounded-2xl border border-slate-800 bg-slate-900/60 p-5 flex flex-col justify-between">
                 <div>
-                  <div className="flex items-center gap-
+                  <div className="flex items-center gap-2 text-sm font-semibold text-white mb-2">
+                    <Target className="w-4 h-4 text-indigo-400" />
+                    <span>Workspace Stack</span>
+                  </div>
+                  <p className="text-xs text-slate-400 mb-4 leading-relaxed">
+                    Modular FastAPI + SQLite + Gemini hybrid RAG is active:
+                  </p>
+                  <ul className="space-y-3 text-xs text-slate-300">
+                    <li className="flex items-start gap-2.5">
+                      <span className="mt-1 w-2 h-2 rounded-full bg-emerald-400 shrink-0" />
+                      <span>Full CRUD notes + category filters + bookmarks</span>
+                    </li>
+                    <li className="flex items-start gap-2.5">
+                      <span className="mt-1 w-2 h-2 rounded-full bg-emerald-400 shrink-0" />
+                      <span>Modular backend (`database.py`, `ai_service.py`, `main.py`)</span>
+                    </li>
+                    <li className="flex items-start gap-2.5">
+                      <span
+                        className={`mt-1 w-2 h-2 rounded-full shrink-0 ${
+                          embeddedNotes + embeddedChunks > 0
+                            ? 'bg-emerald-400'
+                            : 'bg-amber-400'
+                        }`}
+                      />
+                      <span>Semantic embeddings stored in SQLite (click Settings to index older items)</span>
+                    </li>
+                    <li className="flex items-start gap-2.5">
+                      <span className="mt-1 w-2 h-2 rounded-full bg-emerald-400 shrink-0" />
+                      <span>Persistent chat threads, scoped context &amp; Markdown replies</span>
+                    </li>
+                  </ul>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('assistant')}
+                  className="mt-6 w-full inline-flex items-center justify-center gap-2 rounded-xl border border-indigo-500/30 bg-indigo-500/15 hover:bg-indigo-500/25 px-4 py-2.5 text-sm font-medium text-indigo-200 transition-colors cursor-pointer"
+                >
+                  <Bot className="w-4 h-4" />
+                  <span>Open AI Assistant</span>
+                </button>
+              </div>
+            </section>
+          </div>
+        )}
+
+        {/* Knowledge Base / Saved Insights */}
+        {(activeTab === 'knowledge' || activeTab === 'saved') && (
+          <div className="space-y-4">
+            {availableCategories.length > 1 && (
+              <div className="flex flex-wrap gap-2">
+                {availableCategories.map((cat) => {
+                  const isSelected = activeCategory === cat
+                  return (
+                    <button
+                      key={cat}
+                      type="button"
+                      onClick={() => setSelectedCategory(cat)}
+                      className={`rounded-full px-3 py-1 text-xs font-medium border transition-colors cursor-pointer ${
+                        isSelected
+                          ? 'bg-indigo-500/20 text-indigo-200 border-indigo-500/40'
+                          : 'bg-slate-900/60 text-slate-400 border-slate-800 hover:border-slate-700 hover:text-slate-200'
+                      }`}
+                    >
+                      {cat}
+                    </button>
+                  )
+                })}
+              </div>
+            )}
+
+            <section className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
+              {loadingNotes ? (
+                <div className="col-span-full rounded-2xl border border-slate-800 bg-slate-900/40 p-10 flex items-center justify-center gap-2 text-sm text-slate-400">
+                  <Loader2 className="w-4 h-4 animate-spin text-indigo-400" />
+                  <span>Loading notes...</span>
+                </div>
+              ) : filteredNotes.length === 0 ? (
+                <div className="col-span-full rounded-2xl border border-slate-800 bg-slate-900/40 p-10 text-center">
+                  <p className="text-sm text-slate-400">
+                    No matching notes found. Try clearing your search/filter or adding a new note.
+                  </p>
+                </div>
+              ) : (
+                filteredNotes.map(renderNoteCard)
+              )}
+            </section>
+          </div>
+        )}
+
+        {/* Documents Upload */}
+        {activeTab === 'documents' && (
+          <section className="max-w-3xl rounded-2xl border border-slate-800 bg-slate-900/60 p-6 space-y-4">
+            <p className="text-sm text-slate-400">
+              Upload PDF, TXT, or Markdown files to chunk, generate embeddings, and query them inside AI Assistant.
+            </p>
+            <DocumentUploader />
+          </section>
+        )}
+
+        {/* AI Assistant with Persistent Chat History & Scoped RAG */}
+        {activeTab === 'assistant' && (
+          <div className="grid grid-cols-1 lg:grid-cols-4 gap-4 h-[72vh]">
+            {/* Sessions Panel */}
+            <aside className="rounded-2xl border border-slate-800 bg-slate-900/60 p-3 flex flex-col max-h-48 lg:max-h-full overflow-hidden">
+              <button
+                type="button"
+                onClick={handleNewChat}
+                className="w-full inline-flex items-center justify-center gap-1.5 rounded-xl bg-indigo-600/90 hover:bg-indigo-500 px-3 py-2 text-xs font-medium text-white transition-colors mb-3 cursor-pointer"
+              >
+                <MessageSquarePlus className="w-4 h-4" />
+                <span>New Chat</span>
+              </button>
+
+              <div className="flex-1 overflow-y-auto space-y-1 pr-0.5">
+                {sessions.length === 0 ? (
+                  <p className="text-xs text-slate-500 px-2 py-3 text-center">
+                    No saved chats yet.
+                  </p>
+                ) : (
+                  sessions.map((sess) => {
+                    const isActive = activeSessionId === sess.id
+                    return (
+                      <div
+                        key={sess.id}
+                        role="button"
+                        tabIndex={0}
+                        onClick={() => handleSelectSession(sess.id)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' || e.key === ' ') {
+                            handleSelectSession(sess.id)
+                          }
+                        }}
+                        className={`group flex items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-xs transition-colors cursor-pointer ${
+                          isActive
+                            ? 'bg-indigo-500/20 text-indigo-200 border border-indigo-500/30'
+                            : 'text-slate-300 border border-transparent hover:bg-slate-800/70'
+                        }`}
+                      >
+                        <div className="flex items-center gap-2 min-w-0">
+                          <MessageSquare className="w-3.5 h-3.5 shrink-0 text-slate-400" />
+                          <span className="truncate">{sess.title}</span>
+                        </div>
+                        <button
+                          type="button"
+                          aria-label={`Delete chat ${sess.title}`}
+                          onClick={(e) => handleDeleteSession(e, sess.id)}
+                          className="opacity-70 lg:opacity-0 group-hover:opacity-100 p-0.5 text-slate-400 hover:text-rose-400 cursor-pointer"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    )
+                  })
+                )}
+              </div>
+            </aside>
+
+            {/* Chat Column */}
+            <section className="lg:col-span-3 rounded-2xl border border-slate-800 bg-slate-900/60 flex flex-col min-h-0">
+              <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-3.5 border-b border-slate-800">
+                <div className="flex items-center gap-2.5">
+                  <div className="w-8 h-8 rounded-lg bg-indigo-500/20 text-indigo-300 flex items-center justify-center">
+                    <Bot className="w-4 h-4" />
+                  </div>
+                  <div>
+                    <h3 className="text-sm font-semibold text-white">
+                      BrainSpace Assistant
+                    </h3>
+                    <p className="text-xs text-slate-400">{aiSubtitle}</p>
+                  </div>
+                </div>
+
+                <select
+                  aria-label="Search scope"
+                  value={chatScope}
+                  onChange={(e) => setChatScope(e.target.value)}
+                  className="rounded-xl border border-slate-700 bg-slate-950/80 px-2.5 py-1.5 text-xs text-slate-200 focus:border-indigo-500/60 focus:outline-hidden max-w-[220px]"
+                >
+                  <option value="all">Scope: All Knowledge</option>
+                  <option value="notes">Scope: Notes Only</option>
+                  <option value="documents">Scope: All Documents</option>
+                  {documents.map((doc) => (
+                    <option key={doc.id} value={`doc:${doc.id}`}>
+                      Doc: {doc.filename}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="flex-1 overflow-y-auto p-5 space-y-4">
+                {loadingSession ? (
+                  <div className="h-full flex items-center justify-center gap-2 text-sm text-slate-400">
+                    <Loader2 className="w-4 h-4 animate-spin text-indigo-400" />
+                    <span>Loading conversation...</span>
+                  </div>
+                ) : messages.length === 0 ? (
+                  <div className="h-full flex flex-col items-center justify-center text-center px-4">
+                    <div className="w-11 h-11 rounded-2xl bg-indigo-500/15 border border-indigo-500/30 flex items-center justify-center text-indigo-300 mb-3">
+                      <Sparkles className="w-5 h-5" />
+                    </div>
+                    <h4 className="text-sm font-semibold text-white mb-1">
+                      Ask your notes or documents anything
+                    </h4>
+                    <p className="text-xs text-slate-400 max-w-md mb-5">
+                      Conversations persist in SQLite with multi-turn follow-up memory.
+                    </p>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 w-full max-w-xl">
+                      {STARTER_PROMPTS.map((chip) => (
+                        <button
+                          key={chip}
+                          type="button"
+                          onClick={() => sendPrompt(chip)}
+                          className="rounded-xl border border-slate-800 bg-slate-950/70 hover:border-indigo-500/40 hover:bg-indigo-500/10 px-3 py-2.5 text-left text-xs text-slate-300 transition-colors cursor-pointer"
+                        >
+                          {chip}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                ) : (
+                  messages.map((msg, index) => (
+                    <div
+                      key={msg.id}
+                      className={`flex ${
+                        msg.role === 'user' ? 'justify-end' : 'justify-start'
+                      }`}
+                    >
+                      <div
+                        className={`max-w-[88%] rounded-2xl px-4 py-3 ${
+                          msg.role === 'user'
+                            ? 'bg-indigo-600 text-white text-sm leading-relaxed whitespace-pre-line'
+                            : msg.isError
+                              ? 'bg-rose-500/15 text-rose-200 border border-rose-500/30 text-sm'
+                              : 'bg-slate-800/90 text-slate-200 border border-slate-700/70'
+                        }`}
+                      >
+                        {msg.role === 'assistant' && !msg.isError ? (
+                          <FormattedMessage text={msg.text} />
+                        ) : (
+                          <p>{msg.text}</p>
+                        )}
+
+                        {msg.role === 'assistant' && !msg.isError && (
+                          <div className="mt-2.5 pt-2 border-t border-slate-700/80 flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex flex-wrap gap-1.5">
+                              {msg.retrieval_mode && (
+                                <span
+                                  className={`text-[10px] uppercase tracking-wide px-1.5 py-0.5 rounded border ${
+                                    msg.retrieval_mode === 'hybrid'
+                                      ? 'bg-emerald-500/10 text-emerald-300 border-emerald-500/25'
+                                      : 'bg-slate-900/70 text-slate-400 border-slate-700'
+                                  }`}
+                                >
+                                  {msg.retrieval_mode === 'hybrid'
+                                    ? 'Hybrid RAG'
+                                    : 'Keyword'}
+                                </span>
+                              )}
+                              {msg.sources?.map((src) => (
+                                <span
+                                  key={`${src.type || 'src'}-${src.id}`}
+                                  className="text-[11px] px-2 py-0.5 rounded-md bg-slate-900/90 text-indigo-300 border border-indigo-500/20"
+                                >
+                                  {src.type === 'document' ? 'Doc' : 'Note'}: {src.title}
+                                </span>
+                              ))}
+                            </div>
+
+                            <button
+                              type="button"
+                              onClick={() => openSaveFromChat(msg, index)}
+                              className="inline-flex items-center gap-1 text-[11px] font-medium text-indigo-300 hover:text-indigo-200 px-2 py-0.5 rounded-md hover:bg-indigo-500/15 transition-colors cursor-pointer ml-auto"
+                            >
+                              <NotebookPen className="w-3 h-3" />
+                              <span>Save as Note</span>
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  ))
+                )}
+
+                {chatLoading && (
+                  <div className="flex justify-start">
+                    <div className="rounded-2xl px-4 py-2.5 text-sm bg-slate-800/90 text-slate-300 border border-slate-700/70 flex items-center gap-2">
+                      <Loader2 className="w-4 h-4 animate-spin text-indigo-400" />
+                      <span>Retrieving context &amp; thinking...</span>
+                    </div>
+                  </div>
+                )}
+                <div ref={chatEndRef} />
+              </div>
+
+              <form
+                onSubmit={handleSendMessage}
+                className="p-4 border-t border-slate-800 flex items-center gap-2.5"
+              >
+                <input
+                  type="text"
+                  disabled={chatLoading}
+                  value={chatInput}
+                  onChange={(e) => setChatInput(e.target.value)}
+                  placeholder="Ask a question or follow up on the last answer..."
+                  className="flex-1 rounded-xl border border-slate-700 bg-slate-950/70 px-3.5 py-2.5 text-sm text-slate-100 placeholder:text-slate-500 focus:border-indigo-500/60 focus:outline-hidden disabled:opacity-60"
+                />
+                <button
+                  type="submit"
+                  disabled={chatLoading}
+                  aria-label="Send message"
+                  className="rounded-xl bg-indigo-600 hover:bg-indigo-500 p-2.5 text-white transition-colors disabled:opacity-60 cursor-pointer"
+                >
+                  <Send className="w-4 h-4" />
+                </button>
+              </form>
+            </section>
+          </div>
+        )}
+
+        {/* Settings & Vector Index Controls */}
+        {activeTab === 'settings' && (
+          <section className="max-w-2xl space-y-4">
+            <div className="rounded-2xl border border-slate-800 bg-slate-900/60 p-6 space-y-4">
+              <div className="flex items-center justify-between gap-4">
+                <h3 className="text-base font-semibold text-white">
+                  Environment &amp; API Configuration
+                </h3>
+                <button
+                  type="button"
+                  onClick={loadWorkspace}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-slate-700 hover:bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-200 cursor-pointer"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${loadingNotes ? 'animate-spin' : ''}`} />
+                  <span>Test Connection</span>
+                </button>
+              </div>
+              <div className="rounded-xl border border-slate-800 bg-slate-950 p-4 text-xs font-mono text-slate-300 space-y-1.5">
+                <p>Frontend: http://localhost:5173</p>
+                <p>Backend Proxy: /api → http://127.0.0.1:8000</p>
+                <p>
+                  Status: <span className={statusColor}>{statusLabel}</span>
+                </p>
+                {backendInfo && (
+                  <>
+                    <p>Service: {backendInfo.service}</p>
+                    <p>Notes Embedded: {embeddedNotes} / {backendInfo.notes_count}</p>
+                    <p>Doc Chunks Embedded: {embeddedChunks} / {totalChunks}</p>
+                    <p>Chat Sessions: {backendInfo.sessions_count ?? 0}</p>
+                    <p>Chat Model: {backendInfo.ai_model}</p>
+                    <p>Embed Model: {backendInfo.embed_model}</p>
+                  </>
+                )}
+              </div>
+            </div>
+
+            <div className="rounded-2xl border border-slate-800 bg-slate-900/60 p-6 space-y-3">
+              <div className="flex items-center gap-2 text-sm font-semibold text-white">
+                <Sparkles className="w-4 h-4 text-emerald-400" />
+                <span>Semantic Search Index</span>
+              </div>
+              <p className="text-xs text-slate-400 leading-relaxed">
+                New notes and uploaded documents are embedded automatically. Run this once to generate embeddings for older notes and passages created before this upgrade.
+              </p>
+
+              {reindexStatus && (
+                <div
+                  className={`rounded-xl border px-3 py-2 text-xs ${
+                    reindexStatus.type === 'error'
+                      ? 'border-rose-500/40 bg-rose-500/10 text-rose-200'
+                      : reindexStatus.type === 'warning'
+                        ? 'border-amber-500/40 bg-amber-500/10 text-amber-200'
+                        : 'border-emerald-500/40 bg-emerald-500/10 text-emerald-200'
+                  }`}
+                >
+                  {reindexStatus.text}
+                </div>
+              )}
+
+              <div className="flex flex-wrap gap-2.5 pt-1">
+                <button
+                  type="button"
+                  disabled={reindexing}
+                  onClick={() => handleReindex(false)}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 px-3.5 py-2 text-xs font-medium text-white disabled:opacity-60 cursor-pointer"
+                >
+                  {reindexing && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                  <span>Generate Missing Embeddings</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={reindexing}
+                  onClick={() => handleReindex(true)}
+                  className="rounded-xl border border-slate-700 hover:bg-slate-800 px-3.5 py-2 text-xs font-medium text-slate-200 disabled:opacity-60 cursor-pointer"
+                >
+                  Rebuild Full Index
+                </button>
+              </div>
+            </div>
+          </section>
+        )}
+      </main>
+
+      {/* Create / Edit Note Modal */}
+      {showModal && (
+        <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="w-full max-w-md rounded-2xl border border-slate-800 bg-slate-950 p-6">
+            <div className="flex items-center justify-between mb-4">
+              <h3 className="text-base font-semibold text-white">
+                {editingNote ? 'Edit Note' : 'Create New Note'}
+              </h3>
+              <button
+                type="button"
+                aria-label="Close modal"
+                onClick={closeModal}
+                className="text-slate-400 hover:text-white p-1 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {modalError && (
+              <div className="mb-4 rounded-xl border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">
+                {modalError}
+              </div>
+            )}
+
+            <form onSubmit={handleSaveNote} className="space-y-4">
+              <div>
+                <label className="block text-xs font-medium text-slate-300 mb-1.5">
+                  Title
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={newTitle}
+                  onChange={(e) => setNewTitle(e.target.value)}
+                  placeholder="e.g., API Security Notes"
+                  className="w-full rounded-xl border border-slate-800 bg-slate-900 px-3 py-2 text-sm text-slate-100 focus:border-indigo-500/60 focus:outline-hidden"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-300 mb-1.5">
+                  Category
+                </label>
+                <select
+                  value={newCategory}
+                  onChange={(e) => setNewCategory(e.target.value)}
+                  className="w-full rounded-xl border border-slate-800 bg-slate-900 px-3 py-2 text-sm text-slate-100 focus:border-indigo-500/60 focus:outline-hidden"
+                >
+                  {modalCategories.map((cat) => (
+                    <option key={cat}>{cat}</option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-300 mb-1.5">
+                  Tags (comma-separated)
+                </label>
+                <input
+                  type="text"
+                  value={newTags}
+                  onChange={(e) => setNewTags(e.target.value)}
+                  placeholder="e.g., Python, Auth, JWT"
+                  className="w-full rounded-xl border border-slate-800 bg-slate-900 px-3 py-2 text-sm text-slate-100 focus:border-indigo-500/60 focus:outline-hidden"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-300 mb-1.5">
+                  Summary / Content
+                </label>
+                <textarea
+                  required
+                  rows="4"
+                  value={newSummary}
+                  onChange={(e) => setNewSummary(e.target.value)}
+                  placeholder="Write the key points you want to remember..."
+                  className="w-full rounded-xl border border-slate-800 bg-slate-900 px-3 py-2 text-sm text-slate-100 focus:border-indigo-500/60 focus:outline-hidden"
+                />
+              </div>
+
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={closeModal}
+                  className="rounded-xl border border-slate-700 px-3.5 py-2 text-sm text-slate-300 hover:bg-slate-800 cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={savingNote}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 px-4 py-2 text-sm font-medium text-white disabled:opacity-60 cursor-pointer"
+                >
+                  {savingNote && <Loader2 className="w-4 h-4 animate-spin" />}
+                  <span>
+                    {savingNote
+                      ? 'Saving...'
+                      : editingNote
+                        ? 'Save Changes'
+                        : 'Save Note'}
+                  </span>
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+    </div>
+  )
+}

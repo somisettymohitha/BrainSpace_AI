@@ -1,131 +1,38 @@
 from contextlib import asynccontextmanager, closing
 from datetime import datetime
-import io
 import json
-import os
 from pathlib import Path
-import re
-import sqlite3
-from typing import Optional
+from typing import Literal, Optional
 
-from dotenv import load_dotenv
 from fastapi import FastAPI, File, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from google import genai
-from google.genai import types
 from pydantic import BaseModel, Field
-from pypdf import PdfReader
 
-BASE_DIR = Path(__file__).resolve().parent.parent
-DB_PATH = BASE_DIR / "brainspace.db"
-ENV_PATH = BASE_DIR / ".env"
-
-load_dotenv(ENV_PATH)
-
-PLACEHOLDER_KEY = "your_gemini_api_key_here"
-ALLOWED_EXTENSIONS = {".pdf", ".txt", ".md"}
-MAX_UPLOAD_BYTES = 10 * 1024 * 1024  # 10 MB
-
-SEED_NOTES = [
-    {
-        "title": "Project Architecture Roadmap",
-        "category": "Architecture",
-        "tags": ["React", "Vite", "Backend"],
-        "updated": "Today",
-        "saved": True,
-        "summary": (
-            "Frontend runs on Vite 8 + React + Tailwind v4. "
-            "Connected to FastAPI backend with SQLite persistence."
-        ),
-    },
-    {
-        "title": "RAG & Vector Search Notes",
-        "category": "AI Concepts",
-        "tags": ["Embeddings", "Search", "LLM"],
-        "updated": "Yesterday",
-        "saved": True,
-        "summary": (
-            "Chunk uploaded documents into overlapping passages, generate embeddings, "
-            "and retrieve top-k context before sending prompts to the LLM."
-        ),
-    },
-    {
-        "title": "FastAPI Endpoint Checklist",
-        "category": "Backend",
-        "tags": ["Python", "API", "CORS"],
-        "updated": "2 days ago",
-        "saved": False,
-        "summary": (
-            "Endpoints live at /api/health, /api/notes, /api/notes/{id}/bookmark, "
-            "and /api/chat with CORS enabled for http://localhost:5173."
-        ),
-    },
-    {
-        "title": "Weekly Focus & Study Goals",
-        "category": "Productivity",
-        "tags": ["Goals", "Sprint"],
-        "updated": "3 days ago",
-        "saved": False,
-        "summary": (
-            "Finish dashboard shell, wire backend health check, implement note "
-            "persistence, and test end-to-end document upload flow."
-        ),
-    },
-]
-
-STOP_WORDS = {
-    "the", "is", "are", "was", "were", "and", "or", "for", "of", "in", "on",
-    "to", "a", "an", "my", "me", "it", "this", "that", "what", "about",
-    "tell", "show", "find", "with", "from", "how", "can", "you", "do", "does",
-    "all", "note", "notes", "doc", "docs", "document", "documents", "file",
-    "files", "pdf", "summarize", "summary",
-}
+from .ai_service import (
+    chunk_text,
+    deduplicate_sources,
+    embed_texts,
+    extract_text_from_bytes,
+    format_note_for_embedding,
+    generate_chat_reply,
+    get_embed_model,
+    get_gemini_model,
+    is_gemini_configured,
+    retrieve_context,
+)
+from .database import (
+    get_connection,
+    init_db,
+    row_to_document,
+    row_to_message,
+    row_to_note,
+    row_to_session,
+    serialize_embedding,
+)
 
 
-def get_api_key() -> str:
-    return os.getenv("GEMINI_API_KEY", "").strip()
-
-
-def get_gemini_model() -> str:
-    return (
-        os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
-        or "gemini-3.5-flash-lite"
-    )
-
-
-def is_gemini_configured() -> bool:
-    key = get_api_key()
-    return bool(key) and key != PLACEHOLDER_KEY
-
-
-def get_connection() -> sqlite3.Connection:
-    conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA foreign_keys = ON")
-    return conn
-
-
-def row_to_note(row: sqlite3.Row) -> dict:
-    return {
-        "id": row["id"],
-        "title": row["title"],
-        "category": row["category"],
-        "tags": json.loads(row["tags"]),
-        "updated": row["updated"],
-        "saved": bool(row["saved"]),
-        "summary": row["summary"],
-    }
-
-
-def row_to_document(row: sqlite3.Row) -> dict:
-    return {
-        "id": row["id"],
-        "filename": row["filename"],
-        "file_type": row["file_type"],
-        "char_count": row["char_count"],
-        "chunk_count": row["chunk_count"],
-        "uploaded": row["uploaded"],
-    }
+def now_str() -> str:
+    return datetime.now().strftime("%Y-%m-%d %H:%M")
 
 
 def prepare_note_fields(
@@ -146,241 +53,6 @@ def prepare_note_fields(
 
     cleaned_tags = [t.strip() for t in tags if t.strip()] or ["Note"]
     return clean_title, clean_category, cleaned_tags, clean_summary
-
-
-def extract_tokens(prompt: str) -> set[str]:
-    return {
-        tok
-        for tok in re.findall(r"[a-z0-9]+", prompt.lower())
-        if len(tok) >= 2 and tok not in STOP_WORDS
-    }
-
-
-def chunk_text(text: str, chunk_size: int = 800, overlap: int = 150) -> list[str]:
-    cleaned = re.sub(r"\s+", " ", text).strip()
-    if not cleaned:
-        return []
-
-    chunks: list[str] = []
-    start = 0
-    length = len(cleaned)
-    step = max(1, chunk_size - overlap)
-
-    while start < length:
-        end = min(start + chunk_size, length)
-        piece = cleaned[start:end].strip()
-        if piece:
-            chunks.append(piece)
-        if end == length:
-            break
-        start += step
-
-    return chunks
-
-
-def extract_text_from_bytes(filename: str, data: bytes) -> tuple[str, str]:
-    suffix = Path(filename).suffix.lower()
-    if suffix not in ALLOWED_EXTENSIONS:
-        raise HTTPException(
-            status_code=400,
-            detail="Unsupported file type. Upload a .pdf, .txt, or .md file.",
-        )
-
-    if not data:
-        raise HTTPException(status_code=400, detail="Uploaded file is empty.")
-
-    if len(data) > MAX_UPLOAD_BYTES:
-        raise HTTPException(
-            status_code=413,
-            detail="File exceeds the 10 MB upload limit.",
-        )
-
-    if suffix == ".pdf":
-        try:
-            reader = PdfReader(io.BytesIO(data))
-            pages = [(page.extract_text() or "") for page in reader.pages]
-            text = "\n\n".join(pages).strip()
-        except Exception as exc:
-            raise HTTPException(
-                status_code=400,
-                detail=f"Could not read PDF file: {exc}",
-            ) from exc
-    else:
-        text = data.decode("utf-8", errors="replace").strip()
-
-    if not text:
-        raise HTTPException(
-            status_code=400,
-            detail=(
-                "No readable text found in file. "
-                "Scanned or image-only PDFs are not supported yet."
-            ),
-        )
-
-    return text, suffix.lstrip(".")
-
-
-def score_sources(
-    notes: list[dict],
-    chunks: list[dict],
-    prompt: str,
-) -> list[tuple[int, dict]]:
-    tokens = extract_tokens(prompt)
-    if not tokens:
-        return []
-
-    scored: list[tuple[int, dict]] = []
-
-    for note in notes:
-        title_l = note["title"].lower()
-        category_l = note["category"].lower()
-        tags_l = " ".join(note["tags"]).lower()
-        summary_l = note["summary"].lower()
-
-        score = 0
-        for tok in tokens:
-            if tok in title_l:
-                score += 2
-            if tok in tags_l:
-                score += 2
-            if tok in category_l:
-                score += 1
-            if tok in summary_l:
-                score += 1
-
-        if score > 0:
-            scored.append(
-                (
-                    score,
-                    {
-                        "source_key": f"note-{note['id']}",
-                        "id": note["id"],
-                        "title": note["title"],
-                        "type": "note",
-                        "context": (
-                            f"[Note] Title: {note['title']}\n"
-                            f"Category: {note['category']}\n"
-                            f"Tags: {', '.join(note['tags'])}\n"
-                            f"Content: {note['summary']}"
-                        ),
-                        "snippet": note["summary"],
-                    },
-                )
-            )
-
-    for chunk in chunks:
-        filename_l = chunk["filename"].lower()
-        content_l = chunk["content"].lower()
-
-        score = 0
-        for tok in tokens:
-            if tok in filename_l:
-                score += 2
-            if tok in content_l:
-                score += 1
-
-        if score > 0:
-            scored.append(
-                (
-                    score,
-                    {
-                        "source_key": f"doc-{chunk['document_id']}",
-                        "id": f"doc-{chunk['document_id']}",
-                        "title": chunk["filename"],
-                        "type": "document",
-                        "context": (
-                            f"[Document] Title: {chunk['filename']} "
-                            f"(Passage {chunk['chunk_index'] + 1})\n"
-                            f"Content: {chunk['content']}"
-                        ),
-                        "snippet": (
-                            chunk["content"][:280]
-                            + ("..." if len(chunk["content"]) > 280 else "")
-                        ),
-                    },
-                )
-            )
-
-    scored.sort(key=lambda pair: pair[0], reverse=True)
-    return scored
-
-
-def deduplicate_sources(items: list[dict]) -> list[dict]:
-    seen: set[str] = set()
-    output: list[dict] = []
-    for item in items:
-        key = item["source_key"]
-        if key not in seen:
-            seen.add(key)
-            output.append(
-                {
-                    "id": item["id"],
-                    "title": item["title"],
-                    "type": item["type"],
-                }
-            )
-    return output
-
-
-def init_db() -> None:
-    with closing(get_connection()) as conn:
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS notes (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                title TEXT NOT NULL,
-                category TEXT NOT NULL,
-                tags TEXT NOT NULL,
-                updated TEXT NOT NULL,
-                saved INTEGER NOT NULL DEFAULT 0,
-                summary TEXT NOT NULL
-            )
-            """
-        )
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS documents (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                filename TEXT NOT NULL,
-                file_type TEXT NOT NULL,
-                char_count INTEGER NOT NULL,
-                chunk_count INTEGER NOT NULL,
-                uploaded TEXT NOT NULL
-            )
-            """
-        )
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS document_chunks (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                document_id INTEGER NOT NULL,
-                chunk_index INTEGER NOT NULL,
-                content TEXT NOT NULL,
-                FOREIGN KEY (document_id) REFERENCES documents(id) ON DELETE CASCADE
-            )
-            """
-        )
-
-        count = conn.execute("SELECT COUNT(*) FROM notes").fetchone()[0]
-        if count == 0:
-            conn.executemany(
-                """
-                INSERT INTO notes (title, category, tags, updated, saved, summary)
-                VALUES (?, ?, ?, ?, ?, ?)
-                """,
-                [
-                    (
-                        item["title"],
-                        item["category"],
-                        json.dumps(item["tags"]),
-                        item["updated"],
-                        int(item["saved"]),
-                        item["summary"],
-                    )
-                    for item in SEED_NOTES
-                ],
-            )
-        conn.commit()
 
 
 @asynccontextmanager
@@ -419,8 +91,15 @@ class NoteUpdate(BaseModel):
     saved: Optional[bool] = None
 
 
+class SessionCreate(BaseModel):
+    title: str = Field(default="New Chat", max_length=120)
+
+
 class ChatRequest(BaseModel):
     message: str = Field(..., min_length=1)
+    session_id: Optional[int] = None
+    scope: Literal["all", "notes", "documents", "document"] = "all"
+    document_id: Optional[int] = None
 
 
 @app.get("/")
@@ -436,18 +115,33 @@ def root():
 def health_check():
     with closing(get_connection()) as conn:
         notes_count = conn.execute("SELECT COUNT(*) FROM notes").fetchone()[0]
+        embedded_notes = conn.execute(
+            "SELECT COUNT(*) FROM notes WHERE embedding IS NOT NULL"
+        ).fetchone()[0]
         documents_count = conn.execute("SELECT COUNT(*) FROM documents").fetchone()[0]
+        chunks_count = conn.execute("SELECT COUNT(*) FROM document_chunks").fetchone()[0]
+        embedded_chunks = conn.execute(
+            "SELECT COUNT(*) FROM document_chunks WHERE embedding IS NOT NULL"
+        ).fetchone()[0]
+        sessions_count = conn.execute("SELECT COUNT(*) FROM chat_sessions").fetchone()[0]
 
     ai_enabled = is_gemini_configured()
     return {
         "status": "ok",
         "service": "BrainSpace AI Backend",
         "notes_count": notes_count,
+        "embedded_notes_count": embedded_notes,
         "documents_count": documents_count,
+        "chunks_count": chunks_count,
+        "embedded_chunks_count": embedded_chunks,
+        "sessions_count": sessions_count,
         "ai_enabled": ai_enabled,
         "ai_model": get_gemini_model() if ai_enabled else "keyword-fallback",
+        "embed_model": get_embed_model() if ai_enabled else "disabled",
     }
 
+
+# ---------- Notes CRUD ----------
 
 @app.get("/api/notes")
 def list_notes(
@@ -458,7 +152,6 @@ def list_notes(
         rows = conn.execute("SELECT * FROM notes ORDER BY id DESC").fetchall()
 
     notes = [row_to_note(row) for row in rows]
-
     if saved_only:
         notes = [n for n in notes if n["saved"]]
 
@@ -472,25 +165,27 @@ def list_notes(
             or needle in n["summary"].lower()
             or any(needle in tag.lower() for tag in n["tags"])
         ]
-
     return notes
 
 
 @app.post("/api/notes", status_code=201)
 def create_note(payload: NoteCreate):
     title, category, cleaned_tags, summary = prepare_note_fields(
-        payload.title,
-        payload.category,
-        payload.tags,
-        payload.summary,
+        payload.title, payload.category, payload.tags, payload.summary
     )
-    updated = datetime.now().strftime("%Y-%m-%d %H:%M")
+    updated = now_str()
+
+    vectors, _ = embed_texts(
+        [format_note_for_embedding(title, category, cleaned_tags, summary)],
+        task_type="RETRIEVAL_DOCUMENT",
+    )
+    emb_json = serialize_embedding(vectors[0] if vectors else None)
 
     with closing(get_connection()) as conn:
         cursor = conn.execute(
             """
-            INSERT INTO notes (title, category, tags, updated, saved, summary)
-            VALUES (?, ?, ?, ?, ?, ?)
+            INSERT INTO notes (title, category, tags, updated, saved, summary, embedding)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 title,
@@ -499,6 +194,7 @@ def create_note(payload: NoteCreate):
                 updated,
                 int(payload.saved),
                 summary,
+                emb_json,
             ),
         )
         conn.commit()
@@ -512,12 +208,16 @@ def create_note(payload: NoteCreate):
 @app.put("/api/notes/{note_id}")
 def update_note(note_id: int, payload: NoteUpdate):
     title, category, cleaned_tags, summary = prepare_note_fields(
-        payload.title,
-        payload.category,
-        payload.tags,
-        payload.summary,
+        payload.title, payload.category, payload.tags, payload.summary
     )
-    updated = datetime.now().strftime("%Y-%m-%d %H:%M")
+    updated = now_str()
+
+    vectors, _ = embed_texts(
+        [format_note_for_embedding(title, category, cleaned_tags, summary)],
+        task_type="RETRIEVAL_DOCUMENT",
+    )
+    # Set NULL if re-embedding fails so stale vectors aren't kept
+    emb_json = serialize_embedding(vectors[0] if vectors else None)
 
     with closing(get_connection()) as conn:
         row = conn.execute(
@@ -530,7 +230,7 @@ def update_note(note_id: int, payload: NoteUpdate):
         conn.execute(
             """
             UPDATE notes
-            SET title = ?, category = ?, tags = ?, updated = ?, saved = ?, summary = ?
+            SET title = ?, category = ?, tags = ?, updated = ?, saved = ?, summary = ?, embedding = ?
             WHERE id = ?
             """,
             (
@@ -540,6 +240,7 @@ def update_note(note_id: int, payload: NoteUpdate):
                 updated,
                 new_saved,
                 summary,
+                emb_json,
                 note_id,
             ),
         )
@@ -559,9 +260,7 @@ def toggle_bookmark(note_id: int):
             raise HTTPException(status_code=404, detail="Note not found")
 
         new_saved = 0 if row["saved"] else 1
-        conn.execute(
-            "UPDATE notes SET saved = ? WHERE id = ?", (new_saved, note_id)
-        )
+        conn.execute("UPDATE notes SET saved = ? WHERE id = ?", (new_saved, note_id))
         conn.commit()
         updated_row = conn.execute(
             "SELECT * FROM notes WHERE id = ?", (note_id,)
@@ -582,6 +281,8 @@ def delete_note(note_id: int):
     return {"deleted": True, "id": note_id}
 
 
+# ---------- Documents & Semantic Indexing ----------
+
 @app.get("/api/documents")
 def list_documents():
     with closing(get_connection()) as conn:
@@ -598,11 +299,11 @@ async def upload_document(file: UploadFile = File(...)):
 
     if not chunks:
         raise HTTPException(
-            status_code=400,
-            detail="Could not split document into text chunks.",
+            status_code=400, detail="Could not split document into text chunks."
         )
 
-    uploaded = datetime.now().strftime("%Y-%m-%d %H:%M")
+    vectors, _ = embed_texts(chunks, task_type="RETRIEVAL_DOCUMENT")
+    uploaded = now_str()
 
     with closing(get_connection()) as conn:
         cursor = conn.execute(
@@ -615,17 +316,22 @@ async def upload_document(file: UploadFile = File(...)):
         doc_id = cursor.lastrowid
         conn.executemany(
             """
-            INSERT INTO document_chunks (document_id, chunk_index, content)
-            VALUES (?, ?, ?)
+            INSERT INTO document_chunks (document_id, chunk_index, content, embedding)
+            VALUES (?, ?, ?, ?)
             """,
-            [(doc_id, idx, piece) for idx, piece in enumerate(chunks)],
+            [
+                (doc_id, idx, piece, serialize_embedding(vec))
+                for idx, (piece, vec) in enumerate(zip(chunks, vectors))
+            ],
         )
         conn.commit()
         row = conn.execute(
             "SELECT * FROM documents WHERE id = ?", (doc_id,)
         ).fetchone()
 
-    return row_to_document(row)
+    result = row_to_document(row)
+    result["chunks_embedded"] = sum(1 for v in vectors if v is not None)
+    return result
 
 
 @app.delete("/api/documents/{doc_id}")
@@ -640,138 +346,322 @@ def delete_document(doc_id: int):
     return {"deleted": True, "id": doc_id}
 
 
+@app.post("/api/embeddings/reindex")
+def reindex_embeddings(force: bool = Query(default=False)):
+    if not is_gemini_configured():
+        raise HTTPException(
+            status_code=400,
+            detail="Configure GEMINI_API_KEY in backend/.env before generating embeddings.",
+        )
+
+    with closing(get_connection()) as conn:
+        note_query = (
+            "SELECT * FROM notes"
+            if force
+            else "SELECT * FROM notes WHERE embedding IS NULL"
+        )
+        chunk_query = (
+            "SELECT id, content FROM document_chunks"
+            if force
+            else "SELECT id, content FROM document_chunks WHERE embedding IS NULL"
+        )
+        note_rows = conn.execute(note_query).fetchall()
+        chunk_rows = conn.execute(chunk_query).fetchall()
+
+    notes_indexed = 0
+    chunks_indexed = 0
+    warning: Optional[str] = None
+
+    if note_rows:
+        note_texts = [
+            format_note_for_embedding(
+                r["title"], r["category"], json.loads(r["tags"]), r["summary"]
+            )
+            for r in note_rows
+        ]
+        note_vecs, note_err = embed_texts(note_texts, task_type="RETRIEVAL_DOCUMENT")
+        warning = warning or note_err
+        with closing(get_connection()) as conn:
+            for row, vec in zip(note_rows, note_vecs):
+                if vec is not None:
+                    conn.execute(
+                        "UPDATE notes SET embedding = ? WHERE id = ?",
+                        (serialize_embedding(vec), row["id"]),
+                    )
+                    notes_indexed += 1
+            conn.commit()
+
+    if chunk_rows:
+        chunk_texts = [r["content"] for r in chunk_rows]
+        chunk_vecs, chunk_err = embed_texts(chunk_texts, task_type="RETRIEVAL_DOCUMENT")
+        warning = warning or chunk_err
+        with closing(get_connection()) as conn:
+            for row, vec in zip(chunk_rows, chunk_vecs):
+                if vec is not None:
+                    conn.execute(
+                        "UPDATE document_chunks SET embedding = ? WHERE id = ?",
+                        (serialize_embedding(vec), row["id"]),
+                    )
+                    chunks_indexed += 1
+            conn.commit()
+
+    with closing(get_connection()) as conn:
+        notes_count = conn.execute("SELECT COUNT(*) FROM notes").fetchone()[0]
+        embedded_notes = conn.execute(
+            "SELECT COUNT(*) FROM notes WHERE embedding IS NOT NULL"
+        ).fetchone()[0]
+        chunks_count = conn.execute("SELECT COUNT(*) FROM document_chunks").fetchone()[0]
+        embedded_chunks = conn.execute(
+            "SELECT COUNT(*) FROM document_chunks WHERE embedding IS NOT NULL"
+        ).fetchone()[0]
+
+    return {
+        "notes_indexed": notes_indexed,
+        "chunks_indexed": chunks_indexed,
+        "notes_count": notes_count,
+        "embedded_notes_count": embedded_notes,
+        "chunks_count": chunks_count,
+        "embedded_chunks_count": embedded_chunks,
+        "embed_model": get_embed_model(),
+        "warning": warning,
+    }
+
+
+# ---------- Persistent Chat Sessions & Scoped Hybrid RAG ----------
+
+@app.get("/api/chat/sessions")
+def list_chat_sessions():
+    with closing(get_connection()) as conn:
+        rows = conn.execute(
+            """
+            SELECT s.id, s.title, s.created_at, s.updated_at,
+                   COUNT(m.id) AS message_count
+            FROM chat_sessions s
+            LEFT JOIN chat_messages m ON m.session_id = s.id
+            GROUP BY s.id
+            ORDER BY s.updated_at DESC, s.id DESC
+            """
+        ).fetchall()
+    return [row_to_session(row) for row in rows]
+
+
+@app.post("/api/chat/sessions", status_code=201)
+def create_chat_session(payload: SessionCreate):
+    title = payload.title.strip() or "New Chat"
+    stamp = now_str()
+    with closing(get_connection()) as conn:
+        cursor = conn.execute(
+            """
+            INSERT INTO chat_sessions (title, created_at, updated_at)
+            VALUES (?, ?, ?)
+            """,
+            (title, stamp, stamp),
+        )
+        conn.commit()
+        row = conn.execute(
+            """
+            SELECT s.id, s.title, s.created_at, s.updated_at, 0 AS message_count
+            FROM chat_sessions s
+            WHERE s.id = ?
+            """,
+            (cursor.lastrowid,),
+        ).fetchone()
+    return row_to_session(row)
+
+
+@app.get("/api/chat/sessions/{session_id}/messages")
+def get_session_messages(session_id: int):
+    with closing(get_connection()) as conn:
+        exists = conn.execute(
+            "SELECT id FROM chat_sessions WHERE id = ?", (session_id,)
+        ).fetchone()
+        if exists is None:
+            raise HTTPException(status_code=404, detail="Chat session not found")
+        rows = conn.execute(
+            "SELECT * FROM chat_messages WHERE session_id = ? ORDER BY id ASC",
+            (session_id,),
+        ).fetchall()
+    return [row_to_message(row) for row in rows]
+
+
+@app.delete("/api/chat/sessions/{session_id}")
+def delete_chat_session(session_id: int):
+    with closing(get_connection()) as conn:
+        cursor = conn.execute(
+            "DELETE FROM chat_sessions WHERE id = ?", (session_id,)
+        )
+        conn.commit()
+    if cursor.rowcount == 0:
+        raise HTTPException(status_code=404, detail="Chat session not found")
+    return {"deleted": True, "id": session_id}
+
+
 @app.post("/api/chat")
 def chat_with_notes(payload: ChatRequest):
     prompt = payload.message.strip()
     if not prompt:
         raise HTTPException(status_code=400, detail="Message cannot be empty.")
 
+    if payload.scope == "document" and payload.document_id is None:
+        raise HTTPException(
+            status_code=400,
+            detail="Select a document when scope is set to 'document'.",
+        )
+
+    stamp = now_str()
+    auto_title = prompt[:52] + ("..." if len(prompt) > 52 else "")
+
     with closing(get_connection()) as conn:
-        note_rows = conn.execute("SELECT * FROM notes ORDER BY id DESC").fetchall()
-        chunk_rows = conn.execute(
+        # Resolve or create chat session
+        if payload.session_id is not None:
+            session_row = conn.execute(
+                "SELECT * FROM chat_sessions WHERE id = ?", (payload.session_id,)
+            ).fetchone()
+            if session_row is None:
+                raise HTTPException(status_code=404, detail="Chat session not found")
+            session_id = session_row["id"]
+            session_title = session_row["title"]
+            history_rows = conn.execute(
+                "SELECT * FROM chat_messages WHERE session_id = ? ORDER BY id ASC",
+                (session_id,),
+            ).fetchall()
+            history = [row_to_message(r) for r in history_rows]
+        else:
+            cursor = conn.execute(
+                """
+                INSERT INTO chat_sessions (title, created_at, updated_at)
+                VALUES (?, ?, ?)
+                """,
+                (auto_title, stamp, stamp),
+            )
+            conn.commit()
+            session_id = cursor.lastrowid
+            session_title = auto_title
+            history = []
+
+        # Load scoped knowledge items
+        raw_notes = conn.execute("SELECT * FROM notes ORDER BY id DESC").fetchall()
+        note_rows = [
+            {
+                "id": r["id"],
+                "title": r["title"],
+                "category": r["category"],
+                "tags": json.loads(r["tags"]),
+                "summary": r["summary"],
+                "embedding": r["embedding"],
+            }
+            for r in raw_notes
+        ]
+
+        raw_chunks = conn.execute(
             """
-            SELECT c.id, c.document_id, c.chunk_index, c.content, d.filename
+            SELECT c.id, c.document_id, c.chunk_index, c.content, c.embedding, d.filename
             FROM document_chunks c
             JOIN documents d ON d.id = c.document_id
             ORDER BY c.document_id DESC, c.chunk_index ASC
             """
         ).fetchall()
+        chunk_rows = [dict(r) for r in raw_chunks]
 
-    notes = [row_to_note(row) for row in note_rows]
-    chunks = [dict(row) for row in chunk_rows]
-    scored = score_sources(notes, chunks, prompt)
+        scope_label = {
+            "all": "All saved notes and uploaded documents",
+            "notes": "Saved notes only",
+            "documents": "Uploaded documents only",
+        }.get(payload.scope, "All saved notes and uploaded documents")
 
-    # Keyword fallback mode when GEMINI_API_KEY isn't configured
+        if payload.scope == "document" and payload.document_id is not None:
+            doc_row = conn.execute(
+                "SELECT filename FROM documents WHERE id = ?", (payload.document_id,)
+            ).fetchone()
+            if doc_row is None:
+                raise HTTPException(status_code=404, detail="Selected document not found")
+            scope_label = f'Document "{doc_row["filename"]}"'
+
+    context_items, retrieval_mode, had_direct_match = retrieve_context(
+        note_rows=note_rows,
+        chunk_rows=chunk_rows,
+        prompt=prompt,
+        scope=payload.scope,
+        document_id=payload.document_id,
+    )
+
     if not is_gemini_configured():
-        top_items = [pair[1] for pair in scored[:3]]
+        mode = "keyword-fallback"
+        top_items = context_items[:3] if had_direct_match else []
         if not top_items:
-            return {
-                "reply": (
-                    f'No matching notes or documents found for "{prompt}" across '
-                    f"{len(notes)} note(s) and {len(chunks)} document passage(s)."
-                ),
-                "sources": [],
-                "mode": "keyword-fallback",
-            }
-
-        snippets = [f'"{item["title"]}": {item["snippet"]}' for item in top_items]
-        return {
-            "reply": (
-                f"Found {len(top_items)} relevant match(es) (keyword fallback mode):\n\n"
+            reply_text = (
+                f'No matching notes or documents found for "{prompt}" in scope: {scope_label}.'
+            )
+            sources = []
+        else:
+            snippets = [f'**{item["title"]}**\n{item["snippet"]}' for item in top_items]
+            reply_text = (
+                f"Found {len(top_items)} match(es) *(keyword fallback mode)*:\n\n"
                 + "\n\n".join(snippets)
-            ),
-            "sources": deduplicate_sources(top_items),
-            "mode": "keyword-fallback",
-        }
-
-    # Broad query fallback: recent notes + opening passages from uploaded docs
-    if scored:
-        context_items = [pair[1] for pair in scored[:6]]
+            )
+            sources = deduplicate_sources(top_items)
     else:
-        context_items = [
-            {
-                "source_key": f"note-{n['id']}",
-                "id": n["id"],
-                "title": n["title"],
-                "type": "note",
-                "context": (
-                    f"[Note] Title: {n['title']}\n"
-                    f"Category: {n['category']}\n"
-                    f"Tags: {', '.join(n['tags'])}\n"
-                    f"Content: {n['summary']}"
-                ),
-            }
-            for n in notes[:6]
-        ]
-        seen_docs: dict[int, int] = {}
-        for chunk in chunks:
-            doc_id = chunk["document_id"]
-            if seen_docs.get(doc_id, 0) < 2 and len(context_items) < 10:
-                seen_docs[doc_id] = seen_docs.get(doc_id, 0) + 1
-                context_items.append(
-                    {
-                        "source_key": f"doc-{doc_id}",
-                        "id": f"doc-{doc_id}",
-                        "title": chunk["filename"],
-                        "type": "document",
-                        "context": (
-                            f"[Document] Title: {chunk['filename']} "
-                            f"(Passage {chunk['chunk_index'] + 1})\n"
-                            f"Content: {chunk['content']}"
-                        ),
-                    }
-                )
-
-    context_block = (
-        "\n\n---\n\n".join(item["context"] for item in context_items)
-        if context_items
-        else "No notes or documents are currently saved in the workspace."
-    )
-
-    system_instruction = (
-        "You are BrainSpace AI, a concise and helpful personal knowledge assistant. "
-        "Prioritize the user's saved notes and uploaded document passages provided in the context. "
-        "When citing information from a note or document, mention its exact Title (or filename). "
-        "If the user's question goes beyond the workspace context, answer briefly while clearly "
-        "noting what comes from their workspace versus general knowledge."
-    )
-
-    user_content = (
-        f"Saved workspace context:\n\n{context_block}\n\n"
-        f"User question: {prompt}"
-    )
-
-    try:
-        client = genai.Client(api_key=get_api_key())
-        response = client.models.generate_content(
-            model=get_gemini_model(),
-            contents=user_content,
-            config=types.GenerateContentConfig(
-                system_instruction=system_instruction,
-                temperature=0.4,
-            ),
+        mode = "gemini"
+        reply_text = generate_chat_reply(
+            prompt=prompt,
+            context_items=context_items,
+            history=history,
+            scope_label=scope_label,
         )
-        reply_text = (response.text or "").strip()
-        if not reply_text:
-            raise ValueError("Model returned an empty response.")
-    except Exception as exc:
-        raise HTTPException(
-            status_code=502,
-            detail=f"Gemini API error: {exc}",
-        ) from exc
+        if had_direct_match:
+            sources = deduplicate_sources(context_items)
+        else:
+            reply_lower = reply_text.lower()
+            cited = [
+                item for item in context_items if item["title"].lower() in reply_lower
+            ]
+            sources = deduplicate_sources(cited)
 
-    if scored:
-        source_items = context_items
-    else:
-        reply_lower = reply_text.lower()
-        source_items = [
-            item for item in context_items if item["title"].lower() in reply_lower
-        ]
+    # Persist both turns and refresh session title/timestamp
+    with closing(get_connection()) as conn:
+        if session_title == "New Chat":
+            session_title = auto_title
+            conn.execute(
+                "UPDATE chat_sessions SET title = ?, updated_at = ? WHERE id = ?",
+                (session_title, stamp, session_id),
+            )
+        else:
+            conn.execute(
+                "UPDATE chat_sessions SET updated_at = ? WHERE id = ?",
+                (stamp, session_id),
+            )
+
+        user_cur = conn.execute(
+            """
+            INSERT INTO chat_messages (session_id, role, content, sources, mode, retrieval_mode, created_at)
+            VALUES (?, 'user', ?, '[]', ?, ?, ?)
+            """,
+            (session_id, prompt, mode, retrieval_mode, stamp),
+        )
+        asst_cur = conn.execute(
+            """
+            INSERT INTO chat_messages (session_id, role, content, sources, mode, retrieval_mode, created_at)
+            VALUES (?, 'assistant', ?, ?, ?, ?, ?)
+            """,
+            (session_id, reply_text, json.dumps(sources), mode, retrieval_mode, stamp),
+        )
+        conn.commit()
+        user_row = conn.execute(
+            "SELECT * FROM chat_messages WHERE id = ?", (user_cur.lastrowid,)
+        ).fetchone()
+        asst_row = conn.execute(
+            "SELECT * FROM chat_messages WHERE id = ?", (asst_cur.lastrowid,)
+        ).fetchone()
 
     return {
+        "session_id": session_id,
+        "session_title": session_title,
         "reply": reply_text,
-        "sources": deduplicate_sources(source_items),
-        "mode": "gemini",
+        "sources": sources,
+        "mode": mode,
+        "retrieval_mode": retrieval_mode,
+        "user_message": row_to_message(user_row),
+        "assistant_message": row_to_message(asst_row),
     }
 
 

@@ -12,7 +12,7 @@ export default function DocumentUploader() {
       const res = await fetch("/api/documents");
       if (!res.ok) throw new Error("Failed to load uploaded documents.");
       const data = await res.json();
-      setDocuments(data);
+      setDocuments(Array.isArray(data) ? data : []);
     } catch (err) {
       setStatus({ type: "error", text: err.message });
     }
@@ -27,7 +27,10 @@ export default function DocumentUploader() {
     const allowed = [".pdf", ".txt", ".md"];
     const lower = file.name.toLowerCase();
     if (!allowed.some((ext) => lower.endsWith(ext))) {
-      setStatus({ type: "error", text: "Only .pdf, .txt, and .md files are supported." });
+      setStatus({
+        type: "error",
+        text: "Only .pdf, .txt, and .md files are supported.",
+      });
       return;
     }
 
@@ -41,9 +44,13 @@ export default function DocumentUploader() {
       const data = await res.json();
       if (!res.ok) throw new Error(data.detail || "Upload failed.");
       setDocuments((prev) => [data, ...prev]);
+      const embedInfo =
+        typeof data.chunks_embedded === "number" && data.chunks_embedded > 0
+          ? ` (${data.chunks_embedded} embedded for semantic search)`
+          : "";
       setStatus({
         type: "success",
-        text: `Indexed "${data.filename}" into ${data.chunk_count} passage(s).`,
+        text: `Indexed "${data.filename}" into ${data.chunk_count} passage(s)${embedInfo}.`,
       });
     } catch (err) {
       setStatus({ type: "error", text: err.message });
@@ -92,9 +99,13 @@ export default function DocumentUploader() {
           onChange={(e) => handleUpload(e.target.files?.[0])}
         />
         <p className="text-sm font-medium text-slate-200">
-          {uploading ? "Extracting and indexing text..." : "Drop a PDF, TXT, or MD file here"}
+          {uploading
+            ? "Extracting and indexing text..."
+            : "Drop a PDF, TXT, or MD file here"}
         </p>
-        <p className="mt-1 text-xs text-slate-400">or click to browse (max 10 MB)</p>
+        <p className="mt-1 text-xs text-slate-400">
+          or click to browse (max 10 MB)
+        </p>
       </div>
 
       {status && (
@@ -119,14 +130,18 @@ export default function DocumentUploader() {
               className="flex items-center justify-between rounded-xl border border-slate-800 bg-slate-900/70 px-3 py-2.5"
             >
               <div className="min-w-0">
-                <p className="truncate text-sm font-medium text-slate-200">{doc.filename}</p>
+                <p className="truncate text-sm font-medium text-slate-200">
+                  {doc.filename}
+                </p>
                 <p className="text-xs text-slate-400">
-                  {doc.file_type.toUpperCase()} · {doc.chunk_count} chunk(s) · {doc.uploaded}
+                  {doc.file_type.toUpperCase()} · {doc.chunk_count} chunk(s) ·{" "}
+                  {doc.uploaded}
                 </p>
               </div>
               <button
+                type="button"
                 onClick={() => handleDelete(doc.id, doc.filename)}
-                className="ml-3 rounded-lg px-2 py-1 text-xs text-slate-400 transition hover:bg-red-500/15 hover:text-red-300"
+                className="ml-3 rounded-lg px-2 py-1 text-xs text-slate-400 transition hover:bg-red-500/15 hover:text-red-300 cursor-pointer"
               >
                 Delete
               </button>
