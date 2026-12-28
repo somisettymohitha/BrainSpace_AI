@@ -6,6 +6,7 @@ from typing import Literal, Optional
 
 from fastapi import FastAPI, File, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
 from .ai_service import (
@@ -13,8 +14,10 @@ from .ai_service import (
     deduplicate_sources,
     embed_texts,
     extract_text_from_bytes,
+    find_related_notes,
     format_note_for_embedding,
     generate_chat_reply,
+    generate_study_materials,
     get_embed_model,
     get_gemini_model,
     is_gemini_configured,
@@ -102,6 +105,14 @@ class ChatRequest(BaseModel):
     document_id: Optional[int] = None
 
 
+class StudyRequest(BaseModel):
+    mode: Literal["flashcards", "quiz"] = "flashcards"
+    count: int = Field(default=5, ge=2, le=10)
+    scope: Literal["all", "notes", "documents", "document", "category"] = "all"
+    document_id: Optional[int] = None
+    category: Optional[str] = None
+
+
 @app.get("/")
 def root():
     return {
@@ -141,7 +152,7 @@ def health_check():
     }
 
 
-# ---------- Notes CRUD ----------
+# ---------- Notes CRUD & Related Links ----------
 
 @app.get("/api/notes")
 def list_notes(
@@ -216,7 +227,6 @@ def update_note(note_id: int, payload: NoteUpdate):
         [format_note_for_embedding(title, category, cleaned_tags, summary)],
         task_type="RETRIEVAL_DOCUMENT",
     )
-    # Set NULL if re-embedding fails so stale vectors aren't kept
     emb_json = serialize_embedding(vectors[0] if vectors else None)
 
     with closing(get_connection()) as conn:
@@ -281,7 +291,31 @@ def delete_note(note_id: int):
     return {"deleted": True, "id": note_id}
 
 
-# ---------- Documents & Semantic Indexing ----------
+@app.get("/api/notes/{note_id}/related")
+def get_related_notes(note_id: int, limit: int = Query(default=3, ge=1, le=6)):
+    with closing(get_connection()) as conn:
+        rows = conn.execute("SELECT * FROM notes ORDER BY id DESC").fetchall()
+
+    all_notes = [
+        {
+            "id": r["id"],
+            "title": r["title"],
+            "category": r["category"],
+            "tags": json.loads(r["tags"]),
+            "summary": r["summary"],
+            "embedding": r["embedding"],
+        }
+        for r in rows
+    ]
+    target = next((n for n in all_notes if n["id"] == note_id), None)
+    if target is None:
+        raise HTTPException(status_code=404, detail="Note not found")
+
+    related, mode = find_related_notes(target, all_notes, top_k=limit)
+    return {"note_id": note_id, "mode": mode, "related": related}
+
+
+# ---------- Documents, Chunks, Summaries & Export ----------
 
 @app.get("/api/documents")
 def list_documents():
@@ -344,6 +378,121 @@ def delete_document(doc_id: int):
         raise HTTPException(status_code=404, detail="Document not found")
 
     return {"deleted": True, "id": doc_id}
+
+
+@app.get("/api/documents/{doc_id}/chunks")
+def get_document_chunks(doc_id: int):
+    with closing(get_connection()) as conn:
+        doc_row = conn.execute(
+            "SELECT * FROM documents WHERE id = ?", (doc_id,)
+        ).fetchone()
+        if doc_row is None:
+            raise HTTPException(status_code=404, detail="Document not found")
+        chunk_rows = conn.execute(
+            """
+            SELECT id, chunk_index, content, embedding
+            FROM document_chunks
+            WHERE document_id = ?
+            ORDER BY chunk_index ASC
+            """,
+            (doc_id,),
+        ).fetchall()
+
+    return {
+        "document": row_to_document(doc_row),
+        "chunks": [
+            {
+                "id": r["id"],
+                "chunk_index": r["chunk_index"],
+                "content": r["content"],
+                "has_embedding": bool(r["embedding"]),
+            }
+            for r in chunk_rows
+        ],
+    }
+
+
+@app.post("/api/documents/{doc_id}/summarize")
+def summarize_document(doc_id: int):
+    with closing(get_connection()) as conn:
+        doc_row = conn.execute(
+            "SELECT * FROM documents WHERE id = ?", (doc_id,)
+        ).fetchone()
+        if doc_row is None:
+            raise HTTPException(status_code=404, detail="Document not found")
+        chunk_rows = conn.execute(
+            """
+            SELECT chunk_index, content
+            FROM document_chunks
+            WHERE document_id = ?
+            ORDER BY chunk_index ASC
+            LIMIT 10
+            """,
+            (doc_id,),
+        ).fetchall()
+
+    if not chunk_rows:
+        raise HTTPException(status_code=400, detail="Document has no text chunks.")
+
+    doc = row_to_document(doc_row)
+    truncated = doc["chunk_count"] > 10
+
+    if not is_gemini_configured():
+        preview = "\n\n".join(
+            f"Passage {r['chunk_index'] + 1}: {r['content'][:300]}..."
+            for r in chunk_rows[:3]
+        )
+        return {
+            "title": f"Summary: {doc['filename']}",
+            "summary": f"(Keyword fallback mode — no Gemini key)\n\n{preview}",
+            "mode": "keyword-fallback",
+            "truncated": truncated,
+        }
+
+    context_items = [
+        {
+            "context": (
+                f"[Document] {doc['filename']} (Passage {r['chunk_index'] + 1})\n"
+                f"{r['content']}"
+            )
+        }
+        for r in chunk_rows
+    ]
+    summary_text = generate_chat_reply(
+        prompt=(
+            f'Create a concise, structured summary of "{doc["filename"]}" '
+            "with key takeaways as bullet points."
+        ),
+        context_items=context_items,
+        history=[],
+        scope_label=f'Document "{doc["filename"]}"',
+    )
+    return {
+        "title": f"Summary: {doc['filename']}",
+        "summary": summary_text,
+        "mode": "gemini",
+        "truncated": truncated,
+    }
+
+
+@app.get("/api/export")
+def export_workspace():
+    with closing(get_connection()) as conn:
+        note_rows = conn.execute("SELECT * FROM notes ORDER BY id DESC").fetchall()
+        doc_rows = conn.execute("SELECT * FROM documents ORDER BY id DESC").fetchall()
+
+    payload = {
+        "exported_at": now_str(),
+        "app": "BrainSpace AI",
+        "notes": [row_to_note(r) for r in note_rows],
+        "documents": [row_to_document(r) for r in doc_rows],
+    }
+    filename = f"brainspace-backup-{datetime.now().strftime('%Y-%m-%d')}.json"
+    return Response(
+        content=json.dumps(payload, indent=2),
+        media_type="application/json",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
 
 
 @app.post("/api/embeddings/reindex")
@@ -425,6 +574,125 @@ def reindex_embeddings(force: bool = Query(default=False)):
         "embed_model": get_embed_model(),
         "warning": warning,
     }
+
+
+# ---------- Interactive Study Mode ----------
+
+@app.post("/api/study/generate")
+def generate_study_set(payload: StudyRequest):
+    if payload.scope == "document" and payload.document_id is None:
+        raise HTTPException(
+            status_code=400, detail="Select a document for document-scoped study sets."
+        )
+    if payload.scope == "category" and not (payload.category and payload.category.strip()):
+        raise HTTPException(
+            status_code=400, detail="Select a category for category-scoped study sets."
+        )
+
+    context_items: list[dict] = []
+    scope_label = "All saved notes and uploaded documents"
+
+    with closing(get_connection()) as conn:
+        if payload.scope in {"all", "notes", "category"}:
+            rows = conn.execute("SELECT * FROM notes ORDER BY id DESC").fetchall()
+            if payload.scope == "category":
+                target_cat = payload.category.strip().lower()
+                rows = [r for r in rows if r["category"].lower() == target_cat]
+                scope_label = f'Category "{payload.category.strip()}"'
+            elif payload.scope == "notes":
+                scope_label = "Saved notes only"
+
+            for r in rows[:10]:
+                tags = json.loads(r["tags"])
+                context_items.append(
+                    {
+                        "title": r["title"],
+                        "snippet": r["summary"],
+                        "context": (
+                            f"[Note] Title: {r['title']}\n"
+                            f"Category: {r['category']}\n"
+                            f"Tags: {', '.join(tags)}\n"
+                            f"Content: {r['summary']}"
+                        ),
+                    }
+                )
+
+        if payload.scope in {"all", "documents", "document"}:
+            if payload.scope == "document":
+                doc_row = conn.execute(
+                    "SELECT filename FROM documents WHERE id = ?", (payload.document_id,)
+                ).fetchone()
+                if doc_row is None:
+                    raise HTTPException(status_code=404, detail="Selected document not found")
+                scope_label = f'Document "{doc_row["filename"]}"'
+                chunk_rows = conn.execute(
+                    """
+                    SELECT c.chunk_index, c.content, d.filename
+                    FROM document_chunks c
+                    JOIN documents d ON d.id = c.document_id
+                    WHERE c.document_id = ?
+                    ORDER BY c.chunk_index ASC
+                    LIMIT 12
+                    """,
+                    (payload.document_id,),
+                ).fetchall()
+            else:
+                if payload.scope == "documents":
+                    scope_label = "Uploaded documents only"
+                chunk_rows = conn.execute(
+                    """
+                    SELECT c.chunk_index, c.content, d.filename
+                    FROM document_chunks c
+                    JOIN documents d ON d.id = c.document_id
+                    ORDER BY c.document_id DESC, c.chunk_index ASC
+                    LIMIT 8
+                    """
+                ).fetchall()
+
+            for c in chunk_rows:
+                context_items.append(
+                    {
+                        "title": c["filename"],
+                        "snippet": c["content"][:320],
+                        "context": (
+                            f"[Document] Title: {c['filename']} "
+                            f"(Passage {c['chunk_index'] + 1})\n"
+                            f"Content: {c['content']}"
+                        ),
+                    }
+                )
+
+    if not context_items:
+        raise HTTPException(
+            status_code=400,
+            detail=f"No saved content found for {scope_label}. Add notes or upload a document first.",
+        )
+
+    if not is_gemini_configured():
+        if payload.mode == "quiz":
+            raise HTTPException(
+                status_code=400,
+                detail="Configure GEMINI_API_KEY in backend/.env to generate MCQ quizzes.",
+            )
+        return {
+            "mode": "flashcards",
+            "scope_label": scope_label,
+            "items": [
+                {
+                    "front": f"What are the key points of {item['title']}?",
+                    "back": item["snippet"],
+                    "source": item["title"],
+                }
+                for item in context_items[: payload.count]
+            ],
+        }
+
+    return generate_study_materials(
+        context_items=context_items,
+        mode=payload.mode,
+        count=payload.count,
+        scope_label=scope_label,
+    )
 
 
 # ---------- Persistent Chat Sessions & Scoped Hybrid RAG ----------
@@ -512,7 +780,6 @@ def chat_with_notes(payload: ChatRequest):
     auto_title = prompt[:52] + ("..." if len(prompt) > 52 else "")
 
     with closing(get_connection()) as conn:
-        # Resolve or create chat session
         if payload.session_id is not None:
             session_row = conn.execute(
                 "SELECT * FROM chat_sessions WHERE id = ?", (payload.session_id,)
@@ -539,7 +806,6 @@ def chat_with_notes(payload: ChatRequest):
             session_title = auto_title
             history = []
 
-        # Load scoped knowledge items
         raw_notes = conn.execute("SELECT * FROM notes ORDER BY id DESC").fetchall()
         note_rows = [
             {
@@ -617,7 +883,6 @@ def chat_with_notes(payload: ChatRequest):
             ]
             sources = deduplicate_sources(cited)
 
-    # Persist both turns and refresh session title/timestamp
     with closing(get_connection()) as conn:
         if session_title == "New Chat":
             session_title = auto_title

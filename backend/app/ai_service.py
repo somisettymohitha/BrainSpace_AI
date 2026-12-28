@@ -1,4 +1,5 @@
 import io
+import json
 import math
 import os
 from pathlib import Path
@@ -151,9 +152,13 @@ def embed_texts(
     if not is_gemini_configured():
         return [None] * len(texts), "GEMINI_API_KEY is not configured."
 
+    try:
+        client = get_client()
+    except Exception as exc:
+        return [None] * len(texts), f"Gemini client initialization error: {exc}"
+
     results: list[Optional[list[float]]] = []
     last_error: Optional[str] = None
-    client = get_client()
     model = get_embed_model()
 
     for idx in range(0, len(texts), batch_size):
@@ -177,7 +182,10 @@ def embed_texts(
     return results, last_error
 
 
-def cosine_similarity(vec_a: Optional[list[float]], vec_b: Optional[list[float]]) -> float:
+def cosine_similarity(
+    vec_a: Optional[list[float]],
+    vec_b: Optional[list[float]],
+) -> float:
     if not vec_a or not vec_b or len(vec_a) != len(vec_b):
         return 0.0
     dot = sum(a * b for a, b in zip(vec_a, vec_b))
@@ -196,12 +204,21 @@ def keyword_score(tokens: set[str], title: str, body: str, extra: str = "") -> i
     extra_l = extra.lower()
     score = 0
     for tok in tokens:
-        if tok in title_l:
-            score += 2
-        if tok in extra_l:
-            score += 2
-        if tok in body_l:
-            score += 1
+        if len(tok) <= 2:
+            pattern = rf"\b{re.escape(tok)}\b"
+            if re.search(pattern, title_l):
+                score += 2
+            if re.search(pattern, extra_l):
+                score += 2
+            if re.search(pattern, body_l):
+                score += 1
+        else:
+            if tok in title_l:
+                score += 2
+            if tok in extra_l:
+                score += 2
+            if tok in body_l:
+                score += 1
     return score
 
 
@@ -231,7 +248,7 @@ def retrieve_context(
     candidates: list[dict] = []
 
     for note in notes:
-        tags = note["tags"]
+        tags = note.get("tags") or []
         candidates.append(
             {
                 "source_key": f"note-{note['id']}",
@@ -365,20 +382,22 @@ def generate_chat_reply(
         "saved workspace versus general knowledge."
     )
 
-    contents: list[types.Content] = []
-    # Keep the last 6 messages (3 exchanges) for follow-up memory, starting with a user turn
-    recent = history[-6:]
-    while recent and recent[0]["role"] != "user":
-        recent = recent[1:]
+    # Keep the last 6 non-empty messages (3 exchanges), starting with a user turn
+    recent: list[tuple[str, str]] = []
+    for msg in history[-6:]:
+        text = str(msg.get("text") if "text" in msg else msg.get("content") or "").strip()
+        if not text:
+            continue
+        role = "model" if msg.get("role") == "assistant" else "user"
+        recent.append((role, text))
 
-    for msg in recent:
-        role = "model" if msg["role"] == "assistant" else "user"
-        contents.append(
-            types.Content(
-                role=role,
-                parts=[types.Part.from_text(text=msg["text"])],
-            )
-        )
+    while recent and recent[0][0] != "user":
+        recent.pop(0)
+
+    contents: list[types.Content] = [
+        types.Content(role=role, parts=[types.Part.from_text(text=text)])
+        for role, text in recent
+    ]
 
     user_content = (
         f"Scope: {scope_label}\n\n"
@@ -411,3 +430,208 @@ def generate_chat_reply(
             status_code=502,
             detail=f"Gemini API error: {exc}",
         ) from exc
+
+
+def find_related_notes(
+    target_note: dict,
+    all_notes: list[dict],
+    top_k: int = 3,
+) -> tuple[list[dict], str]:
+    """Return (related_notes, retrieval_mode) excluding target_note."""
+    target_tags_list = target_note.get("tags") or []
+    target_vec = parse_embedding(target_note.get("embedding"))
+    target_tokens = extract_tokens(
+        f"{target_note['title']} {target_note['category']} "
+        f"{' '.join(target_tags_list)} {target_note['summary']}"
+    )
+    target_tags = {t.lower() for t in target_tags_list}
+
+    scored: list[tuple[float, dict]] = []
+    used_semantic = False
+
+    for note in all_notes:
+        if note["id"] == target_note["id"]:
+            continue
+
+        note_tags_list = note.get("tags") or []
+        note_vec = parse_embedding(note.get("embedding"))
+        sim = cosine_similarity(target_vec, note_vec) if (target_vec and note_vec) else 0.0
+        shared_tags = len(target_tags & {t.lower() for t in note_tags_list})
+        cat_match = 1 if note["category"].lower() == target_note["category"].lower() else 0
+        other_tokens = extract_tokens(
+            f"{note['title']} {note['category']} {' '.join(note_tags_list)} {note['summary']}"
+        )
+        shared_words = len(target_tokens & other_tokens)
+
+        if target_vec and note_vec:
+            kw_boost = min(0.2, shared_tags * 0.08 + cat_match * 0.04 + shared_words * 0.02)
+            score = round(sim + kw_boost, 4)
+            if sim >= 0.25 or shared_tags > 0 or shared_words >= 2:
+                if sim >= 0.25:
+                    used_semantic = True
+                scored.append(
+                    (
+                        score,
+                        {
+                            "id": note["id"],
+                            "title": note["title"],
+                            "category": note["category"],
+                            "tags": note_tags_list,
+                            "summary": note["summary"],
+                            "similarity": round(min(0.99, max(0.0, sim)), 3),
+                            "score": score,
+                        },
+                    )
+                )
+        else:
+            raw_kw = shared_tags * 3 + cat_match * 2 + shared_words
+            if raw_kw > 0:
+                scored.append(
+                    (
+                        float(raw_kw),
+                        {
+                            "id": note["id"],
+                            "title": note["title"],
+                            "category": note["category"],
+                            "tags": note_tags_list,
+                            "summary": note["summary"],
+                            "similarity": None,
+                            "score": float(raw_kw),
+                        },
+                    )
+                )
+
+    scored.sort(key=lambda pair: pair[0], reverse=True)
+    mode = "semantic" if used_semantic else "keyword-fallback"
+    return [pair[1] for pair in scored[:top_k]], mode
+
+
+def generate_study_materials(
+    context_items: list[dict],
+    mode: str,
+    count: int,
+    scope_label: str,
+) -> dict:
+    if mode not in {"flashcards", "quiz"}:
+        raise HTTPException(
+            status_code=400,
+            detail="Study mode must be either 'flashcards' or 'quiz'.",
+        )
+
+    if not context_items:
+        raise HTTPException(
+            status_code=400,
+            detail=f"No saved content found in scope: {scope_label}.",
+        )
+
+    context_block = "\n\n---\n\n".join(item["context"] for item in context_items)
+
+    if mode == "flashcards":
+        schema_prompt = (
+            f"Create exactly {count} high-yield study flashcards based ONLY on the provided context. "
+            "Return valid JSON strictly matching this shape:\n"
+            '{"items": [{"front": "Short question or concept", "back": "Clear concise answer", "source": "Exact note title or filename"}]}'
+        )
+    else:
+        schema_prompt = (
+            f"Create exactly {count} multiple-choice quiz questions based ONLY on the provided context. "
+            "Each question must have exactly 4 distinct options and a 0-based answer_index (0, 1, 2, or 3). "
+            "Return valid JSON strictly matching this shape:\n"
+            '{"items": [{"question": "Question text", "options": ["A", "B", "C", "D"], "answer_index": 0, "explanation": "Brief explanation referencing the context", "source": "Exact note title or filename"}]}'
+        )
+
+    user_content = (
+        f"Scope: {scope_label}\n\n"
+        f"Workspace content:\n\n{context_block}\n\n"
+        f"Task: {schema_prompt}"
+    )
+
+    try:
+        client = get_client()
+        response = client.models.generate_content(
+            model=get_gemini_model(),
+            contents=user_content,
+            config=types.GenerateContentConfig(
+                system_instruction=(
+                    "You are BrainSpace AI Study Coach. Generate accurate study materials "
+                    "grounded strictly in the user's saved notes and documents. Output JSON only."
+                ),
+                temperature=0.4,
+                response_mime_type="application/json",
+            ),
+        )
+        raw = (response.text or "").strip()
+        if not raw:
+            raise ValueError("Model returned an empty response.")
+
+        fence_match = re.search(r"```(?:json)?\s*([\s\S]*?)```", raw)
+        cleaned = fence_match.group(1).strip() if fence_match else raw
+        parsed = json.loads(cleaned)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(
+            status_code=502,
+            detail=f"Failed to generate study set from Gemini: {exc}",
+        ) from exc
+
+    if isinstance(parsed, dict):
+        raw_items = parsed.get("items", [])
+    elif isinstance(parsed, list):
+        raw_items = parsed
+    else:
+        raw_items = []
+
+    if not isinstance(raw_items, list):
+        raw_items = []
+
+    validated: list[dict] = []
+
+    if mode == "flashcards":
+        for item in raw_items:
+            if not isinstance(item, dict):
+                continue
+            front = str(item.get("front", "")).strip()
+            back = str(item.get("back", "")).strip()
+            source = str(item.get("source", "")).strip()
+            if front and back:
+                validated.append({"front": front, "back": back, "source": source})
+    else:
+        for item in raw_items:
+            if not isinstance(item, dict):
+                continue
+            question = str(item.get("question", "")).strip()
+            raw_options = item.get("options")
+            options = (
+                [str(o).strip() for o in raw_options if str(o).strip()]
+                if isinstance(raw_options, list)
+                else []
+            )
+            raw_answer = item.get("answer_index", -1)
+            if isinstance(raw_answer, bool):
+                answer_index = -1
+            else:
+                try:
+                    answer_index = int(raw_answer)
+                except (TypeError, ValueError):
+                    answer_index = -1
+            explanation = str(item.get("explanation", "")).strip()
+            source = str(item.get("source", "")).strip()
+            if question and len(options) == 4 and 0 <= answer_index < 4:
+                validated.append(
+                    {
+                        "question": question,
+                        "options": options,
+                        "answer_index": answer_index,
+                        "explanation": explanation,
+                        "source": source,
+                    }
+                )
+
+    if not validated:
+        raise HTTPException(
+            status_code=502,
+            detail="Gemini returned an unexpected study format. Please try again.",
+        )
+
+    return {"mode": mode, "scope_label": scope_label, "items": validated[:count]}

@@ -8,9 +8,10 @@ import {
   ChevronRight,
   Database,
   FileText,
-  Layers,
+  GraduationCap,
   LayoutDashboard,
   Lightbulb,
+  Link2,
   Loader2,
   MessageSquare,
   MessageSquarePlus,
@@ -29,12 +30,14 @@ import {
   Zap,
 } from 'lucide-react'
 import DocumentUploader from './components/DocumentUploader'
+import StudyTab from './components/StudyTab'
 
 const NAV_ITEMS = [
   { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
   { id: 'knowledge', label: 'Knowledge Base', icon: BookOpen },
   { id: 'documents', label: 'Documents', icon: Upload },
   { id: 'assistant', label: 'AI Assistant', icon: Bot },
+  { id: 'study', label: 'Study Mode', icon: GraduationCap },
   { id: 'saved', label: 'Saved Insights', icon: Bookmark },
   { id: 'settings', label: 'Settings', icon: Settings2 },
 ]
@@ -215,6 +218,7 @@ export default function App() {
 
   const [reindexing, setReindexing] = useState(false)
   const [reindexStatus, setReindexStatus] = useState(null)
+  const [relatedModal, setRelatedModal] = useState(null)
 
   const chatEndRef = useRef(null)
 
@@ -379,6 +383,30 @@ export default function App() {
     setShowModal(false)
     setEditingNote(null)
     setModalError('')
+  }
+
+  async function handleOpenRelated(note) {
+    setRelatedModal({ note, loading: true, items: [], mode: '', error: '' })
+    try {
+      const res = await fetch(`/api/notes/${note.id}/related`)
+      const data = await res.json()
+      if (!res.ok) throw new Error(data.detail || 'Could not find related notes.')
+      setRelatedModal({
+        note,
+        loading: false,
+        items: Array.isArray(data.related) ? data.related : [],
+        mode: data.mode || 'keyword-fallback',
+        error: '',
+      })
+    } catch (error) {
+      setRelatedModal({
+        note,
+        loading: false,
+        items: [],
+        mode: '',
+        error: error?.message || 'Could not find related notes.',
+      })
+    }
   }
 
   async function handleToggleSave(id) {
@@ -627,6 +655,15 @@ export default function App() {
               )}
             </div>
             <div className="flex items-center gap-1">
+              <button
+                type="button"
+                title="Find related notes"
+                aria-label={`Find related notes for ${note.title}`}
+                onClick={() => handleOpenRelated(note)}
+                className="p-1 rounded-lg text-slate-500 hover:text-emerald-300 hover:bg-emerald-500/10 transition-colors cursor-pointer"
+              >
+                <Link2 className="w-3.5 h-3.5" />
+              </button>
               <button
                 type="button"
                 aria-label={`Edit ${note.title}`}
@@ -1005,8 +1042,22 @@ export default function App() {
             <p className="text-sm text-slate-400">
               Upload PDF, TXT, or Markdown files to chunk, generate embeddings, and query them inside AI Assistant.
             </p>
-            <DocumentUploader />
+            <DocumentUploader
+              onNoteCreated={loadWorkspace}
+              onAskDocument={(docId) => {
+                setChatScope(`doc:${docId}`)
+                setActiveTab('assistant')
+              }}
+            />
           </section>
+        )}
+
+        {activeTab === 'study' && (
+          <StudyTab
+            notes={notes}
+            documents={documents}
+            aiEnabled={Boolean(backendInfo?.ai_enabled)}
+          />
         )}
 
         {/* AI Assistant with Persistent Chat History & Scoped RAG */}
@@ -1306,6 +1357,13 @@ export default function App() {
                 >
                   Rebuild Full Index
                 </button>
+                <a
+                  href="/api/export"
+                  download
+                  className="rounded-xl border border-slate-700 hover:bg-slate-800 px-3.5 py-2 text-xs font-medium text-slate-200 inline-flex items-center"
+                >
+                  Export Backup (JSON)
+                </a>
               </div>
             </div>
           </section>
@@ -1417,6 +1475,79 @@ export default function App() {
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {relatedModal && (
+        <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="w-full max-w-md rounded-2xl border border-slate-800 bg-slate-950 p-6 space-y-4">
+            <div className="flex items-start justify-between gap-2">
+              <div>
+                <h3 className="text-base font-semibold text-white">Related Notes</h3>
+                <p className="text-xs text-slate-400 mt-0.5 truncate max-w-[300px]">
+                  Connections for &ldquo;{relatedModal.note.title}&rdquo;
+                </p>
+              </div>
+              <button
+                type="button"
+                aria-label="Close related notes"
+                onClick={() => setRelatedModal(null)}
+                className="text-slate-400 hover:text-white p-1 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {relatedModal.loading ? (
+              <div className="flex items-center gap-2 text-xs text-slate-400 py-4">
+                <Loader2 className="w-4 h-4 animate-spin text-indigo-400" />
+                <span>Computing note similarity...</span>
+              </div>
+            ) : relatedModal.error ? (
+              <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">
+                {relatedModal.error}
+              </div>
+            ) : relatedModal.items.length === 0 ? (
+              <p className="text-xs text-slate-400 py-3">
+                No closely related notes yet. Try adding more notes or running{' '}
+                <strong>Settings &rarr; Generate Missing Embeddings</strong>.
+              </p>
+            ) : (
+              <div className="space-y-2.5">
+                <span className="inline-block text-[10px] uppercase tracking-wide px-2 py-0.5 rounded border border-emerald-500/30 bg-emerald-500/10 text-emerald-300">
+                  {relatedModal.mode === 'semantic'
+                    ? 'Semantic Vector Match'
+                    : 'Keyword / Tag Match'}
+                </span>
+                {relatedModal.items.map((item) => (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => {
+                      setRelatedModal(null)
+                      const fullNote = notes.find((n) => n.id === item.id)
+                      if (fullNote) openEditModal(fullNote)
+                    }}
+                    className="w-full text-left rounded-xl border border-slate-800 bg-slate-900/70 hover:border-indigo-500/40 p-3 space-y-1 transition cursor-pointer"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-sm font-medium text-slate-100 truncate">
+                        {item.title}
+                      </span>
+                      {typeof item.similarity === 'number' && (
+                        <span className="text-[11px] font-medium text-emerald-300 shrink-0">
+                          {Math.round(item.similarity * 100)}%
+                        </span>
+                      )}
+                    </div>
+                    <p className="text-xs text-slate-400 line-clamp-2">
+                      {item.summary}
+                    </p>
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
         </div>
       )}
