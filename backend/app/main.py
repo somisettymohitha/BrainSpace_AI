@@ -113,6 +113,21 @@ class StudyRequest(BaseModel):
     category: Optional[str] = None
 
 
+class ImportNoteItem(BaseModel):
+    title: str = Field(default="", max_length=200)
+    category: str = Field(default="AI Concepts", max_length=80)
+    tags: Optional[list[str]] = None
+    summary: str = Field(default="")
+    saved: bool = False
+    updated: Optional[str] = None
+
+
+class ImportRequest(BaseModel):
+    notes: list[ImportNoteItem] = Field(default_factory=list)
+    documents: list[dict] = Field(default_factory=list)
+    overwrite_existing: bool = False
+
+
 @app.get("/")
 def root():
     return {
@@ -493,6 +508,157 @@ def export_workspace():
         media_type="application/json",
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
+
+
+@app.post("/api/import")
+def import_workspace(payload: ImportRequest):
+    if not payload.notes:
+        raise HTTPException(
+            status_code=400,
+            detail="Backup file contains no notes to import.",
+        )
+    if len(payload.notes) > 500:
+        raise HTTPException(
+            status_code=400,
+            detail="Backup import is limited to 500 notes per request.",
+        )
+
+    with closing(get_connection()) as conn:
+        existing_rows = conn.execute(
+            "SELECT id, title FROM notes ORDER BY id ASC"
+        ).fetchall()
+    existing_by_title = {
+        row["title"].strip().lower(): row["id"] for row in existing_rows
+    }
+
+    to_insert: list[tuple[str, str, list[str], str, int, str]] = []
+    to_update: list[tuple[int, str, str, list[str], str, int, str]] = []
+    seen_in_batch: set[str] = set()
+    skipped = 0
+    default_stamp = now_str()
+
+    for item in payload.notes:
+        try:
+            title, category, cleaned_tags, summary = prepare_note_fields(
+                item.title,
+                item.category or "AI Concepts",
+                item.tags or [],
+                item.summary,
+            )
+        except HTTPException:
+            skipped += 1
+            continue
+
+        key = title.lower()
+        if key in seen_in_batch:
+            skipped += 1
+            continue
+        seen_in_batch.add(key)
+
+        stamp = (item.updated or "").strip()[:32] or default_stamp
+        saved_int = int(bool(item.saved))
+
+        if key in existing_by_title:
+            if not payload.overwrite_existing:
+                skipped += 1
+                continue
+            to_update.append(
+                (
+                    existing_by_title[key],
+                    title,
+                    category,
+                    cleaned_tags,
+                    summary,
+                    saved_int,
+                    stamp,
+                )
+            )
+        else:
+            to_insert.append((title, category, cleaned_tags, summary, saved_int, stamp))
+
+    texts_to_embed = [
+        format_note_for_embedding(title, category, tags, summary)
+        for title, category, tags, summary, _, _ in to_insert
+    ] + [
+        format_note_for_embedding(title, category, tags, summary)
+        for _, title, category, tags, summary, _, _ in to_update
+    ]
+
+    if texts_to_embed and is_gemini_configured():
+        vectors, warning = embed_texts(
+            texts_to_embed, task_type="RETRIEVAL_DOCUMENT"
+        )
+    else:
+        vectors = [None] * len(texts_to_embed)
+        warning = None
+
+    insert_vecs = vectors[: len(to_insert)]
+    update_vecs = vectors[len(to_insert) :]
+    embedded_count = sum(1 for vector in vectors if vector is not None)
+
+    with closing(get_connection()) as conn:
+        for (title, category, tags, summary, saved_int, stamp), vector in zip(
+            to_insert, insert_vecs
+        ):
+            conn.execute(
+                """
+                INSERT INTO notes (title, category, tags, updated, saved, summary, embedding)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    title,
+                    category,
+                    json.dumps(tags),
+                    stamp,
+                    saved_int,
+                    summary,
+                    serialize_embedding(vector),
+                ),
+            )
+
+        for (
+            note_id,
+            title,
+            category,
+            tags,
+            summary,
+            saved_int,
+            stamp,
+        ), vector in zip(to_update, update_vecs):
+            conn.execute(
+                """
+                UPDATE notes
+                SET title = ?, category = ?, tags = ?, updated = ?, saved = ?, summary = ?,
+                    embedding = COALESCE(?, embedding)
+                WHERE id = ?
+                """,
+                (
+                    title,
+                    category,
+                    json.dumps(tags),
+                    stamp,
+                    saved_int,
+                    summary,
+                    serialize_embedding(vector),
+                    note_id,
+                ),
+            )
+        conn.commit()
+
+    docs_note = (
+        "Backup document entries are metadata-only; re-upload the original PDF/TXT/MD files in Documents if needed."
+        if payload.documents
+        else None
+    )
+
+    return {
+        "imported": len(to_insert),
+        "updated": len(to_update),
+        "skipped": skipped,
+        "embedded": embedded_count,
+        "warning": warning,
+        "documents_note": docs_note,
+    }
 
 
 @app.post("/api/embeddings/reindex")

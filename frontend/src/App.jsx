@@ -409,6 +409,63 @@ export default function App() {
     }
   }
 
+  const [importingBackup, setImportingBackup] = useState(false)
+  const [overwriteImport, setOverwriteImport] = useState(false)
+  const [importStatus, setImportStatus] = useState(null)
+
+  async function handleImportBackup(event) {
+    const file = event.target.files?.[0]
+    if (!file) return
+
+    setImportingBackup(true)
+    setImportStatus(null)
+    try {
+      const rawText = await file.text()
+      const parsed = JSON.parse(rawText)
+      const incomingNotes = Array.isArray(parsed) ? parsed : parsed?.notes
+
+      if (!Array.isArray(incomingNotes) || incomingNotes.length === 0) {
+        throw new Error('No notes found in that JSON backup file.')
+      }
+
+      const res = await fetch('/api/import', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          notes: incomingNotes,
+          documents: Array.isArray(parsed?.documents) ? parsed.documents : [],
+          overwrite_existing: overwriteImport,
+        }),
+      })
+      const data = await res.json()
+      if (!res.ok) throw new Error(data.detail || 'Backup import failed.')
+
+      const parts = [
+        `Imported ${data.imported} new note(s)`,
+        data.updated ? `updated ${data.updated}` : null,
+        data.skipped ? `skipped ${data.skipped}` : null,
+        data.embedded ? `embedded ${data.embedded}` : null,
+      ].filter(Boolean)
+
+      const docsHint = data.documents_note ? ` ${data.documents_note}` : ''
+      const warningHint = data.warning ? ` Warning: ${data.warning}` : ''
+
+      setImportStatus({
+        type: data.warning ? 'warning' : 'success',
+        text: `${parts.join(', ')}.${docsHint}${warningHint}`,
+      })
+      await loadWorkspace()
+    } catch (error) {
+      setImportStatus({
+        type: 'error',
+        text: error?.message || 'Could not import backup JSON.',
+      })
+    } finally {
+      setImportingBackup(false)
+      event.target.value = ''
+    }
+  }
+
   async function handleToggleSave(id) {
     setApiError('')
     try {
@@ -1364,7 +1421,43 @@ export default function App() {
                 >
                   Export Backup (JSON)
                 </a>
+                <label
+                  className={`rounded-xl border border-slate-700 hover:bg-slate-800 px-3.5 py-2 text-xs font-medium text-slate-200 inline-flex items-center cursor-pointer ${
+                    importingBackup ? 'opacity-60 pointer-events-none' : ''
+                  }`}
+                >
+                  {importingBackup ? 'Importing...' : 'Import Backup (JSON)'}
+                  <input
+                    type="file"
+                    accept=".json,application/json"
+                    className="hidden"
+                    disabled={importingBackup}
+                    onChange={handleImportBackup}
+                  />
+                </label>
+                <label className="inline-flex items-center gap-2 text-xs text-slate-400 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={overwriteImport}
+                    onChange={(e) => setOverwriteImport(e.target.checked)}
+                    className="rounded border-slate-700 bg-slate-900 accent-indigo-500"
+                  />
+                  <span>Overwrite matching titles</span>
+                </label>
               </div>
+              {importStatus && (
+                <div
+                  className={`rounded-xl border px-3 py-2 text-xs ${
+                    importStatus.type === 'error'
+                      ? 'border-rose-500/30 bg-rose-500/10 text-rose-200'
+                      : importStatus.type === 'warning'
+                        ? 'border-amber-500/30 bg-amber-500/10 text-amber-200'
+                        : 'border-emerald-500/30 bg-emerald-500/10 text-emerald-200'
+                  }`}
+                >
+                  {importStatus.text}
+                </div>
+              )}
             </div>
           </section>
         )}
