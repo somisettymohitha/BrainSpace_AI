@@ -1,15 +1,18 @@
+from contextlib import closing
 import sqlite3
 
 from fastapi.testclient import TestClient
+import jwt
 import pytest
 
+import app.auth as app_auth
 import app.ai_service as app_ai
 import app.database as app_db
 import app.main as app_main
 
 
 @pytest.fixture()
-def client(tmp_path, monkeypatch):
+def unauthenticated_client(tmp_path, monkeypatch):
     db_file = tmp_path / "test_brainspace.db"
 
     def fake_get_connection():
@@ -22,6 +25,7 @@ def client(tmp_path, monkeypatch):
         monkeypatch.setattr(app_db, "DB_PATH", db_file)
 
     monkeypatch.setattr(app_db, "get_connection", fake_get_connection)
+    monkeypatch.setattr(app_auth, "get_connection", fake_get_connection)
     monkeypatch.setattr(app_main, "get_connection", fake_get_connection)
     monkeypatch.setattr(app_db, "SEED_NOTES", [])
     monkeypatch.setattr(app_main, "is_gemini_configured", lambda: False)
@@ -31,6 +35,23 @@ def client(tmp_path, monkeypatch):
 
     with TestClient(app_main.app) as test_client:
         yield test_client
+
+
+@pytest.fixture()
+def client(unauthenticated_client):
+    response = unauthenticated_client.post(
+        "/api/auth/register",
+        json={
+            "name": "Test Owner",
+            "email": "owner@example.com",
+            "password": "test-password-123",
+        },
+    )
+    assert response.status_code == 201, response.text
+    unauthenticated_client.headers.update(
+        {"Authorization": f"Bearer {response.json()['access_token']}"}
+    )
+    return unauthenticated_client
 
 
 def create_sample_note(client, **overrides):
@@ -54,8 +75,293 @@ def test_health_check_fallback_mode(client):
     assert data["status"] == "ok"
     assert data["ai_enabled"] is False
     assert data["ai_model"] == "keyword-fallback"
-    assert data["notes_count"] == 0
-    assert data["documents_count"] == 0
+    assert "notes_count" not in data
+    assert "documents_count" not in data
+
+    stats = client.get("/api/stats")
+    assert stats.status_code == 200
+    assert stats.json()["notes_count"] == 0
+    assert stats.json()["documents_count"] == 0
+
+
+def test_authentication_and_per_user_data_isolation(unauthenticated_client):
+    unauthenticated = unauthenticated_client.get("/api/notes")
+    assert unauthenticated.status_code == 401
+    assert unauthenticated_client.get("/api/auth/me").status_code == 401
+    missing_exp_token = jwt.encode(
+        {"sub": "1"},
+        app_auth.get_jwt_secret(),
+        algorithm=app_auth.ALGORITHM,
+    )
+    assert unauthenticated_client.get(
+        "/api/stats",
+        headers={"Authorization": f"Bearer {missing_exp_token}"},
+    ).status_code == 401
+
+    first_registration = unauthenticated_client.post(
+        "/api/auth/register",
+        json={
+            "name": "  First User  ",
+            "email": "First@example.com",
+            "password": "first-password-123",
+        },
+    )
+    assert first_registration.status_code == 201
+    first_user = first_registration.json()["user"]
+    first_token = first_registration.json()["access_token"]
+    assert first_user["name"] == "First User"
+    assert first_user["email"] == "first@example.com"
+    assert "password_hash" not in first_user
+
+    first_headers = {"Authorization": f"Bearer {first_token}"}
+    assert (
+        unauthenticated_client.get("/api/auth/me", headers=first_headers).json()
+        == first_user
+    )
+    assert (
+        unauthenticated_client.post(
+            "/api/auth/login",
+            json={"email": "FIRST@example.com", "password": "wrong-password"},
+        ).status_code
+        == 401
+    )
+    assert (
+        unauthenticated_client.post(
+            "/api/auth/register",
+            json={
+                "name": "Duplicate",
+                "email": "FIRST@example.com",
+                "password": "another-password-123",
+            },
+        ).status_code
+        == 409
+    )
+
+    first_note = unauthenticated_client.post(
+        "/api/notes",
+        headers=first_headers,
+        json={
+            "title": "Private first note",
+            "category": "Backend",
+            "tags": [],
+            "summary": "Only the first account should see this.",
+        },
+    )
+    assert first_note.status_code == 201
+    first_note_id = first_note.json()["id"]
+
+    first_document = unauthenticated_client.post(
+        "/api/upload",
+        headers=first_headers,
+        files={"file": ("private.txt", b"Private document content.", "text/plain")},
+    )
+    assert first_document.status_code == 201
+    first_document_id = first_document.json()["id"]
+
+    first_session = unauthenticated_client.post(
+        "/api/chat/sessions",
+        headers=first_headers,
+        json={"title": "Private session"},
+    )
+    assert first_session.status_code == 201
+    first_session_id = first_session.json()["id"]
+
+    second_registration = unauthenticated_client.post(
+        "/api/auth/register",
+        json={
+            "name": "Second User",
+            "email": "second@example.com",
+            "password": "second-password-123",
+        },
+    )
+    assert second_registration.status_code == 201
+    second_headers = {
+        "Authorization": f"Bearer {second_registration.json()['access_token']}"
+    }
+
+    assert unauthenticated_client.get(
+        "/api/notes", headers=second_headers
+    ).json() == []
+    assert unauthenticated_client.get(
+        "/api/documents", headers=second_headers
+    ).json() == []
+    assert unauthenticated_client.get(
+        "/api/chat/sessions", headers=second_headers
+    ).json() == []
+
+    second_stats = unauthenticated_client.get("/api/stats", headers=second_headers)
+    assert second_stats.status_code == 200
+    assert second_stats.json()["notes_count"] == 0
+    assert second_stats.json()["documents_count"] == 0
+    assert second_stats.json()["sessions_count"] == 0
+
+    assert (
+        unauthenticated_client.delete(
+            f"/api/notes/{first_note_id}", headers=second_headers
+        ).status_code
+        == 404
+    )
+    assert (
+        unauthenticated_client.get(
+            f"/api/documents/{first_document_id}/chunks", headers=second_headers
+        ).status_code
+        == 404
+    )
+    assert (
+        unauthenticated_client.get(
+            f"/api/chat/sessions/{first_session_id}/messages",
+            headers=second_headers,
+        ).status_code
+        == 404
+    )
+    second_backup = unauthenticated_client.get(
+        "/api/export", headers=second_headers
+    ).json()
+    assert second_backup["notes"] == []
+    assert second_backup["documents"] == []
+
+
+def test_first_registration_claims_existing_rows(unauthenticated_client):
+    with closing(app_db.get_connection()) as conn:
+        conn.execute(
+            """
+            INSERT INTO notes (title, category, tags, updated, saved, summary)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (
+                "Legacy note",
+                "Backend",
+                '["legacy"]',
+                "Yesterday",
+                0,
+                "Keep this note during account setup.",
+            ),
+        )
+        conn.execute(
+            """
+            INSERT INTO documents (filename, file_type, char_count, chunk_count, uploaded)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            ("legacy.txt", "txt", 12, 1, "Yesterday"),
+        )
+        conn.execute(
+            """
+            INSERT INTO chat_sessions (title, created_at, updated_at)
+            VALUES (?, ?, ?)
+            """,
+            ("Legacy session", "Yesterday", "Yesterday"),
+        )
+        conn.commit()
+
+    response = unauthenticated_client.post(
+        "/api/auth/register",
+        json={
+            "name": "First Owner",
+            "email": "first-owner@example.com",
+            "password": "first-owner-password",
+        },
+    )
+    assert response.status_code == 201
+    headers = {"Authorization": f"Bearer {response.json()['access_token']}"}
+
+    assert [n["title"] for n in unauthenticated_client.get(
+        "/api/notes", headers=headers
+    ).json()] == ["Legacy note"]
+    assert [d["filename"] for d in unauthenticated_client.get(
+        "/api/documents", headers=headers
+    ).json()] == ["legacy.txt"]
+    assert [s["title"] for s in unauthenticated_client.get(
+        "/api/chat/sessions", headers=headers
+    ).json()] == ["Legacy session"]
+
+
+def test_legacy_schema_migration_preserves_existing_rows(tmp_path, monkeypatch):
+    db_file = tmp_path / "legacy_brainspace.db"
+    conn = sqlite3.connect(str(db_file))
+    conn.row_factory = sqlite3.Row
+    conn.execute(
+        """
+        CREATE TABLE notes (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            title TEXT NOT NULL,
+            category TEXT NOT NULL,
+            tags TEXT NOT NULL,
+            updated TEXT NOT NULL,
+            saved INTEGER NOT NULL DEFAULT 0,
+            summary TEXT NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE documents (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            filename TEXT NOT NULL,
+            file_type TEXT NOT NULL,
+            char_count INTEGER NOT NULL,
+            chunk_count INTEGER NOT NULL,
+            uploaded TEXT NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE chat_sessions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            title TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        """
+        INSERT INTO notes (title, category, tags, updated, saved, summary)
+        VALUES ('Existing note', 'Backend', '["SQLite"]', 'Yesterday', 0, 'Keep me')
+        """
+    )
+    conn.execute(
+        """
+        INSERT INTO documents (filename, file_type, char_count, chunk_count, uploaded)
+        VALUES ('existing.txt', 'txt', 10, 1, 'Yesterday')
+        """
+    )
+    conn.execute(
+        """
+        INSERT INTO chat_sessions (title, created_at, updated_at)
+        VALUES ('Existing session', 'Yesterday', 'Yesterday')
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    def legacy_connection():
+        legacy_conn = sqlite3.connect(str(db_file), check_same_thread=False)
+        legacy_conn.row_factory = sqlite3.Row
+        legacy_conn.execute("PRAGMA foreign_keys = ON")
+        return legacy_conn
+
+    monkeypatch.setattr(app_db, "get_connection", legacy_connection)
+    app_db.init_db()
+
+    with closing(legacy_connection()) as migrated:
+        note = migrated.execute(
+            "SELECT title, user_id FROM notes"
+        ).fetchone()
+        document = migrated.execute(
+            "SELECT filename, user_id FROM documents"
+        ).fetchone()
+        session = migrated.execute(
+            "SELECT title, user_id FROM chat_sessions"
+        ).fetchone()
+        user_table = migrated.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'users'"
+        ).fetchone()
+
+    assert tuple(note) == ("Existing note", None)
+    assert tuple(document) == ("existing.txt", None)
+    assert tuple(session) == ("Existing session", None)
+    assert user_table is not None
 
 
 def test_notes_crud_and_tag_deduplication(client):
@@ -102,6 +408,39 @@ def test_notes_crud_and_tag_deduplication(client):
     assert response.status_code == 200
     assert response.json() == {"deleted": True, "id": note_id}
     assert client.get("/api/notes").json() == []
+
+
+def test_saving_note_preserves_existing_embedding(client, monkeypatch):
+    note = create_sample_note(client)
+    with closing(app_db.get_connection()) as conn:
+        conn.execute(
+            "UPDATE notes SET embedding = ? WHERE id = ?",
+            ('[0.1, 0.2, 0.3]', note["id"]),
+        )
+        conn.commit()
+
+    def unexpected_embedding_request(*args, **kwargs):
+        raise AssertionError("Saving an unchanged note should not re-embed it.")
+
+    monkeypatch.setattr(app_main, "embed_texts", unexpected_embedding_request)
+    response = client.put(
+        f"/api/notes/{note['id']}",
+        json={
+            "title": note["title"],
+            "category": note["category"],
+            "tags": note["tags"],
+            "summary": note["summary"],
+            "saved": True,
+        },
+    )
+
+    assert response.status_code == 200
+    with closing(app_db.get_connection()) as conn:
+        embedding = conn.execute(
+            "SELECT embedding FROM notes WHERE id = ?",
+            (note["id"],),
+        ).fetchone()["embedding"]
+    assert embedding == "[0.1, 0.2, 0.3]"
 
 
 def test_related_notes_keyword_fallback(client):

@@ -12,6 +12,7 @@ import {
   Sparkles,
   XCircle,
 } from 'lucide-react'
+import { authFetch } from '../lib/auth'
 
 const OPTION_LABELS = ['A', 'B', 'C', 'D']
 
@@ -52,7 +53,7 @@ export default function StudyTab({ notes = [], documents = [], aiEnabled = false
     }
 
     try {
-      const res = await fetch('/api/study/generate', {
+      const res = await authFetch('/api/study/generate', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

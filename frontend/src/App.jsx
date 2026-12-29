@@ -13,6 +13,7 @@ import {
   Lightbulb,
   Link2,
   Loader2,
+  LogOut,
   MessageSquare,
   MessageSquarePlus,
   NotebookPen,
@@ -30,7 +31,9 @@ import {
   Zap,
 } from 'lucide-react'
 import DocumentUploader from './components/DocumentUploader'
+import AuthScreen from './components/AuthScreen'
 import StudyTab from './components/StudyTab'
+import { authFetch, clearToken, getToken } from './lib/auth'
 
 const NAV_ITEMS = [
   { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
@@ -188,6 +191,8 @@ function FormattedMessage({ text }) {
 
 export default function App() {
   const [activeTab, setActiveTab] = useState('dashboard')
+  const [currentUser, setCurrentUser] = useState(null)
+  const [authChecking, setAuthChecking] = useState(true)
   const [notes, setNotes] = useState([])
   const [documents, setDocuments] = useState([])
   const [searchQuery, setSearchQuery] = useState('')
@@ -222,17 +227,34 @@ export default function App() {
 
   const chatEndRef = useRef(null)
 
+  const resetWorkspaceData = useCallback(() => {
+    setNotes([])
+    setDocuments([])
+    setSessions([])
+    setActiveSessionId(null)
+    setMessages([])
+    setBackendInfo(null)
+    setBackendStatus('checking')
+    setApiError('')
+    setSelectedCategory('All')
+    setRelatedModal(null)
+    setReindexStatus(null)
+    setImportStatus(null)
+  }, [])
+
   const loadWorkspace = useCallback(async () => {
     setLoadingNotes(true)
     setBackendStatus('checking')
     setApiError('')
 
     try {
-      const [healthRes, notesRes, docsRes, sessionsRes] = await Promise.all([
-        fetch('/api/health'),
-        fetch('/api/notes'),
-        fetch('/api/documents'),
-        fetch('/api/chat/sessions'),
+      const [healthRes, notesRes, docsRes, sessionsRes, statsRes] =
+        await Promise.all([
+        authFetch('/api/health'),
+        authFetch('/api/notes'),
+        authFetch('/api/documents'),
+        authFetch('/api/chat/sessions'),
+        authFetch('/api/stats'),
       ])
 
       if (!healthRes.ok) {
@@ -241,13 +263,17 @@ export default function App() {
       if (!notesRes.ok) {
         throw new Error(await parseError(notesRes, 'Failed to load notes.'))
       }
+      if (!statsRes.ok) {
+        throw new Error(await parseError(statsRes, 'Failed to load workspace stats.'))
+      }
 
-      const [healthData, notesData] = await Promise.all([
+      const [healthData, notesData, statsData] = await Promise.all([
         healthRes.json(),
         notesRes.json(),
+        statsRes.json(),
       ])
 
-      setBackendInfo(healthData)
+      setBackendInfo({ ...healthData, ...statsData })
       setNotes(Array.isArray(notesData) ? notesData : [])
       if (docsRes.ok) {
         const docsData = await docsRes.json()
@@ -273,8 +299,8 @@ export default function App() {
   const refreshAssistantMeta = useCallback(async () => {
     try {
       const [docsRes, sessionsRes] = await Promise.all([
-        fetch('/api/documents'),
-        fetch('/api/chat/sessions'),
+        authFetch('/api/documents'),
+        authFetch('/api/chat/sessions'),
       ])
       if (docsRes.ok) {
         const docsData = await docsRes.json()
@@ -289,9 +315,46 @@ export default function App() {
     }
   }, [])
 
+  const handleSignOut = useCallback(() => {
+    clearToken()
+    setCurrentUser(null)
+    resetWorkspaceData()
+  }, [resetWorkspaceData])
+
   useEffect(() => {
-    loadWorkspace()
-  }, [loadWorkspace])
+    const handleUnauthorized = () => {
+      handleSignOut()
+      setAuthChecking(false)
+    }
+
+    window.addEventListener('brainspace:unauthorized', handleUnauthorized)
+
+    const restoreSession = async () => {
+      if (!getToken()) {
+        setAuthChecking(false)
+        return
+      }
+
+      try {
+        const response = await authFetch('/api/auth/me')
+        if (!response.ok) {
+          throw new Error(await parseError(response, 'Could not restore sign-in.'))
+        }
+        setCurrentUser(await response.json())
+        await loadWorkspace()
+      } catch {
+        clearToken()
+        resetWorkspaceData()
+      } finally {
+        setAuthChecking(false)
+      }
+    }
+
+    restoreSession()
+    return () => {
+      window.removeEventListener('brainspace:unauthorized', handleUnauthorized)
+    }
+  }, [handleSignOut, loadWorkspace, resetWorkspaceData])
 
   useEffect(() => {
     if (activeTab === 'assistant') {
@@ -388,7 +451,7 @@ export default function App() {
   async function handleOpenRelated(note) {
     setRelatedModal({ note, loading: true, items: [], mode: '', error: '' })
     try {
-      const res = await fetch(`/api/notes/${note.id}/related`)
+      const res = await authFetch(`/api/notes/${note.id}/related`)
       const data = await res.json()
       if (!res.ok) throw new Error(data.detail || 'Could not find related notes.')
       setRelatedModal({
@@ -428,7 +491,7 @@ export default function App() {
         throw new Error('No notes found in that JSON backup file.')
       }
 
-      const res = await fetch('/api/import', {
+      const res = await authFetch('/api/import', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -469,7 +532,7 @@ export default function App() {
   async function handleToggleSave(id) {
     setApiError('')
     try {
-      const res = await fetch(`/api/notes/${id}/bookmark`, { method: 'PATCH' })
+      const res = await authFetch(`/api/notes/${id}/bookmark`, { method: 'PATCH' })
       if (!res.ok) {
         throw new Error(await parseError(res, 'Could not update bookmark.'))
       }
@@ -486,7 +549,7 @@ export default function App() {
     setApiError('')
     setDeletingId(id)
     try {
-      const res = await fetch(`/api/notes/${id}`, { method: 'DELETE' })
+      const res = await authFetch(`/api/notes/${id}`, { method: 'DELETE' })
       if (!res.ok) {
         throw new Error(await parseError(res, 'Could not delete note.'))
       }
@@ -515,7 +578,7 @@ export default function App() {
     const method = isEditing ? 'PUT' : 'POST'
 
     try {
-      const res = await fetch(url, {
+      const res = await authFetch(url, {
         method,
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -561,7 +624,7 @@ export default function App() {
     setActiveSessionId(sessionId)
     setLoadingSession(true)
     try {
-      const res = await fetch(`/api/chat/sessions/${sessionId}/messages`)
+      const res = await authFetch(`/api/chat/sessions/${sessionId}/messages`)
       if (!res.ok) {
         throw new Error(await parseError(res, 'Could not load chat thread.'))
       }
@@ -583,7 +646,7 @@ export default function App() {
   async function handleDeleteSession(event, sessionId) {
     event.stopPropagation()
     try {
-      const res = await fetch(`/api/chat/sessions/${sessionId}`, {
+      const res = await authFetch(`/api/chat/sessions/${sessionId}`, {
         method: 'DELETE',
       })
       if (!res.ok) {
@@ -621,7 +684,7 @@ export default function App() {
     }
 
     try {
-      const res = await fetch('/api/chat', {
+      const res = await authFetch('/api/chat', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -671,7 +734,7 @@ export default function App() {
     setReindexing(true)
     setReindexStatus(null)
     try {
-      const res = await fetch(`/api/embeddings/reindex?force=${force}`, {
+      const res = await authFetch(`/api/embeddings/reindex?force=${force}`, {
         method: 'POST',
       })
       const data = await res.json()
@@ -687,6 +750,27 @@ export default function App() {
       setReindexStatus({ type: 'error', text: error.message })
     } finally {
       setReindexing(false)
+    }
+  }
+
+  async function handleExportBackup() {
+    try {
+      const response = await authFetch('/api/export')
+      if (!response.ok) {
+        throw new Error(
+          await parseError(response, 'Could not export workspace backup.')
+        )
+      }
+
+      const blob = await response.blob()
+      const url = URL.createObjectURL(blob)
+      const anchor = document.createElement('a')
+      anchor.href = url
+      anchor.download = `brainspace-backup-${new Date().toISOString().slice(0, 10)}.json`
+      anchor.click()
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+    } catch (error) {
+      setApiError(error?.message || 'Could not export workspace backup.')
     }
   }
 
@@ -801,6 +885,27 @@ export default function App() {
   const embeddedChunks = backendInfo?.embedded_chunks_count ?? 0
   const totalChunks = backendInfo?.chunks_count ?? 0
 
+  if (authChecking) {
+    return (
+      <div className="min-h-screen bg-slate-950 text-slate-300 flex items-center justify-center gap-2">
+        <Loader2 className="w-4 h-4 animate-spin text-indigo-400" />
+        <span className="text-sm">Restoring your workspace...</span>
+      </div>
+    )
+  }
+
+  if (!currentUser) {
+    return (
+      <AuthScreen
+        onAuthenticated={(user) => {
+          setCurrentUser(user)
+          setAuthChecking(false)
+          loadWorkspace()
+        }}
+      />
+    )
+  }
+
   return (
     <div className="min-h-screen bg-[#090d16] text-slate-100 flex flex-col md:flex-row">
       {/* Sidebar */}
@@ -840,7 +945,7 @@ export default function App() {
           </nav>
         </div>
 
-        <div className="hidden md:block mt-8 rounded-xl border border-slate-800 bg-slate-900/60 p-3.5">
+        <div className="mt-8 rounded-xl border border-slate-800 bg-slate-900/60 p-3.5">
           <div className={`flex items-center gap-2 text-xs font-medium mb-1 ${statusColor}`}>
             <Zap className="w-3.5 h-3.5" />
             <span>API {statusLabel}</span>
@@ -854,6 +959,24 @@ export default function App() {
                 ? 'Start uvicorn in backend/ to load live notes.'
                 : 'Connecting to http://127.0.0.1:8000...'}
           </p>
+          <div className="mt-3 flex items-center justify-between gap-2 border-t border-slate-800 pt-3">
+            <div className="min-w-0">
+              <p className="truncate text-xs font-medium text-slate-200">
+                {currentUser.name}
+              </p>
+              <p className="truncate text-[11px] text-slate-500">
+                {currentUser.email}
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={handleSignOut}
+              className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-slate-700 px-2.5 py-1.5 text-xs text-slate-300 hover:bg-slate-800 hover:text-white cursor-pointer"
+            >
+              <LogOut className="w-3.5 h-3.5" />
+              <span>Sign Out</span>
+            </button>
+          </div>
         </div>
       </aside>
 
@@ -1414,13 +1537,13 @@ export default function App() {
                 >
                   Rebuild Full Index
                 </button>
-                <a
-                  href="/api/export"
-                  download
-                  className="rounded-xl border border-slate-700 hover:bg-slate-800 px-3.5 py-2 text-xs font-medium text-slate-200 inline-flex items-center"
+                <button
+                  type="button"
+                  onClick={handleExportBackup}
+                  className="rounded-xl border border-slate-700 hover:bg-slate-800 px-3.5 py-2 text-xs font-medium text-slate-200 inline-flex items-center cursor-pointer"
                 >
                   Export Backup (JSON)
-                </a>
+                </button>
                 <label
                   className={`rounded-xl border border-slate-700 hover:bg-slate-800 px-3.5 py-2 text-xs font-medium text-slate-200 inline-flex items-center cursor-pointer ${
                     importingBackup ? 'opacity-60 pointer-events-none' : ''

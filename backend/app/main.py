@@ -2,14 +2,16 @@ from contextlib import asynccontextmanager, closing
 from datetime import datetime
 import json
 from pathlib import Path
+import sqlite3
 from typing import Literal, Optional
 
-from fastapi import FastAPI, File, HTTPException, Query, UploadFile
+from fastapi import Depends, FastAPI, File, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
 from .ai_service import (
+    MAX_UPLOAD_BYTES,
     chunk_text,
     deduplicate_sources,
     embed_texts,
@@ -31,6 +33,14 @@ from .database import (
     row_to_note,
     row_to_session,
     serialize_embedding,
+)
+from .auth import (
+    create_access_token,
+    get_current_user,
+    hash_password,
+    normalize_email,
+    row_to_user,
+    verify_password,
 )
 
 
@@ -54,7 +64,15 @@ def prepare_note_fields(
             detail="Title, category, and summary cannot be blank.",
         )
 
-    cleaned_tags = [t.strip() for t in tags if t.strip()] or ["Note"]
+    cleaned_tags: list[str] = []
+    seen_tags: set[str] = set()
+    for tag in tags:
+        cleaned_tag = tag.strip()
+        normalized_tag = cleaned_tag.casefold()
+        if cleaned_tag and normalized_tag not in seen_tags:
+            cleaned_tags.append(cleaned_tag)
+            seen_tags.add(normalized_tag)
+    cleaned_tags = cleaned_tags or ["Note"]
     return clean_title, clean_category, cleaned_tags, clean_summary
 
 
@@ -128,6 +146,17 @@ class ImportRequest(BaseModel):
     overwrite_existing: bool = False
 
 
+class RegisterRequest(BaseModel):
+    name: str = Field(..., min_length=1, max_length=80)
+    email: str = Field(..., min_length=5, max_length=254)
+    password: str = Field(..., min_length=8, max_length=128)
+
+
+class LoginRequest(BaseModel):
+    email: str = Field(..., min_length=5, max_length=254)
+    password: str = Field(..., min_length=1, max_length=128)
+
+
 @app.get("/")
 def root():
     return {
@@ -139,31 +168,135 @@ def root():
 
 @app.get("/api/health")
 def health_check():
-    with closing(get_connection()) as conn:
-        notes_count = conn.execute("SELECT COUNT(*) FROM notes").fetchone()[0]
-        embedded_notes = conn.execute(
-            "SELECT COUNT(*) FROM notes WHERE embedding IS NOT NULL"
-        ).fetchone()[0]
-        documents_count = conn.execute("SELECT COUNT(*) FROM documents").fetchone()[0]
-        chunks_count = conn.execute("SELECT COUNT(*) FROM document_chunks").fetchone()[0]
-        embedded_chunks = conn.execute(
-            "SELECT COUNT(*) FROM document_chunks WHERE embedding IS NOT NULL"
-        ).fetchone()[0]
-        sessions_count = conn.execute("SELECT COUNT(*) FROM chat_sessions").fetchone()[0]
-
     ai_enabled = is_gemini_configured()
     return {
         "status": "ok",
         "service": "BrainSpace AI Backend",
+        "ai_enabled": ai_enabled,
+        "ai_model": get_gemini_model() if ai_enabled else "keyword-fallback",
+        "embed_model": get_embed_model() if ai_enabled else "disabled",
+    }
+
+
+@app.post("/api/auth/register", status_code=201)
+def register_user(payload: RegisterRequest):
+    name = payload.name.strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="Name cannot be blank.")
+    email = normalize_email(payload.email)
+    password_hash_value = hash_password(payload.password)
+    stamp = now_str()
+
+    with closing(get_connection()) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            is_first_user = (
+                conn.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 0
+            )
+            cursor = conn.execute(
+                """
+                INSERT INTO users (name, email, password_hash, created_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                (name, email, password_hash_value, stamp),
+            )
+            user_id = cursor.lastrowid
+            if is_first_user:
+                for table in ("notes", "documents", "chat_sessions"):
+                    conn.execute(
+                        f"UPDATE {table} SET user_id = ? WHERE user_id IS NULL",
+                        (user_id,),
+                    )
+            conn.commit()
+        except sqlite3.IntegrityError as exc:
+            conn.rollback()
+            raise HTTPException(
+                status_code=409,
+                detail="An account with this email already exists.",
+            ) from exc
+
+        row = conn.execute(
+            "SELECT id, name, email, created_at FROM users WHERE id = ?",
+            (user_id,),
+        ).fetchone()
+
+    user = row_to_user(row)
+    return {
+        "access_token": create_access_token(user["id"], user["email"]),
+        "token_type": "bearer",
+        "user": user,
+    }
+
+
+@app.post("/api/auth/login")
+def login_user(payload: LoginRequest):
+    email = normalize_email(payload.email)
+    with closing(get_connection()) as conn:
+        row = conn.execute(
+            "SELECT id, name, email, password_hash, created_at FROM users WHERE email = ?",
+            (email,),
+        ).fetchone()
+
+    if row is None or not verify_password(payload.password, row["password_hash"]):
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid email or password.",
+        )
+
+    user = row_to_user(row)
+    return {
+        "access_token": create_access_token(user["id"], user["email"]),
+        "token_type": "bearer",
+        "user": user,
+    }
+
+
+@app.get("/api/auth/me")
+def get_me(current_user: dict = Depends(get_current_user)):
+    return current_user
+
+
+@app.get("/api/stats")
+def get_workspace_stats(current_user: dict = Depends(get_current_user)):
+    user_id = current_user["id"]
+    with closing(get_connection()) as conn:
+        notes_count = conn.execute(
+            "SELECT COUNT(*) FROM notes WHERE user_id = ?", (user_id,)
+        ).fetchone()[0]
+        embedded_notes = conn.execute(
+            "SELECT COUNT(*) FROM notes WHERE user_id = ? AND embedding IS NOT NULL",
+            (user_id,),
+        ).fetchone()[0]
+        documents_count = conn.execute(
+            "SELECT COUNT(*) FROM documents WHERE user_id = ?", (user_id,)
+        ).fetchone()[0]
+        chunks_count = conn.execute(
+            """
+            SELECT COUNT(*) FROM document_chunks c
+            JOIN documents d ON d.id = c.document_id
+            WHERE d.user_id = ?
+            """,
+            (user_id,),
+        ).fetchone()[0]
+        embedded_chunks = conn.execute(
+            """
+            SELECT COUNT(*) FROM document_chunks c
+            JOIN documents d ON d.id = c.document_id
+            WHERE d.user_id = ? AND c.embedding IS NOT NULL
+            """,
+            (user_id,),
+        ).fetchone()[0]
+        sessions_count = conn.execute(
+            "SELECT COUNT(*) FROM chat_sessions WHERE user_id = ?", (user_id,)
+        ).fetchone()[0]
+
+    return {
         "notes_count": notes_count,
         "embedded_notes_count": embedded_notes,
         "documents_count": documents_count,
         "chunks_count": chunks_count,
         "embedded_chunks_count": embedded_chunks,
         "sessions_count": sessions_count,
-        "ai_enabled": ai_enabled,
-        "ai_model": get_gemini_model() if ai_enabled else "keyword-fallback",
-        "embed_model": get_embed_model() if ai_enabled else "disabled",
     }
 
 
@@ -173,9 +306,13 @@ def health_check():
 def list_notes(
     q: Optional[str] = Query(default=None, description="Search keyword"),
     saved_only: bool = Query(default=False),
+    current_user: dict = Depends(get_current_user),
 ):
     with closing(get_connection()) as conn:
-        rows = conn.execute("SELECT * FROM notes ORDER BY id DESC").fetchall()
+        rows = conn.execute(
+            "SELECT * FROM notes WHERE user_id = ? ORDER BY id DESC",
+            (current_user["id"],),
+        ).fetchall()
 
     notes = [row_to_note(row) for row in rows]
     if saved_only:
@@ -195,7 +332,10 @@ def list_notes(
 
 
 @app.post("/api/notes", status_code=201)
-def create_note(payload: NoteCreate):
+def create_note(
+    payload: NoteCreate,
+    current_user: dict = Depends(get_current_user),
+):
     title, category, cleaned_tags, summary = prepare_note_fields(
         payload.title, payload.category, payload.tags, payload.summary
     )
@@ -210,8 +350,8 @@ def create_note(payload: NoteCreate):
     with closing(get_connection()) as conn:
         cursor = conn.execute(
             """
-            INSERT INTO notes (title, category, tags, updated, saved, summary, embedding)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO notes (title, category, tags, updated, saved, summary, embedding, user_id)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 title,
@@ -221,42 +361,60 @@ def create_note(payload: NoteCreate):
                 int(payload.saved),
                 summary,
                 emb_json,
+                current_user["id"],
             ),
         )
         conn.commit()
         row = conn.execute(
-            "SELECT * FROM notes WHERE id = ?", (cursor.lastrowid,)
+            "SELECT * FROM notes WHERE id = ? AND user_id = ?",
+            (cursor.lastrowid, current_user["id"]),
         ).fetchone()
 
     return row_to_note(row)
 
 
 @app.put("/api/notes/{note_id}")
-def update_note(note_id: int, payload: NoteUpdate):
+def update_note(
+    note_id: int,
+    payload: NoteUpdate,
+    current_user: dict = Depends(get_current_user),
+):
     title, category, cleaned_tags, summary = prepare_note_fields(
         payload.title, payload.category, payload.tags, payload.summary
     )
     updated = now_str()
 
-    vectors, _ = embed_texts(
-        [format_note_for_embedding(title, category, cleaned_tags, summary)],
-        task_type="RETRIEVAL_DOCUMENT",
-    )
-    emb_json = serialize_embedding(vectors[0] if vectors else None)
-
     with closing(get_connection()) as conn:
         row = conn.execute(
-            "SELECT * FROM notes WHERE id = ?", (note_id,)
+            "SELECT * FROM notes WHERE id = ? AND user_id = ?",
+            (note_id, current_user["id"]),
         ).fetchone()
         if row is None:
             raise HTTPException(status_code=404, detail="Note not found")
 
-        new_saved = int(payload.saved) if payload.saved is not None else row["saved"]
+    existing_tags = json.loads(row["tags"])
+    content_changed = (
+        title != row["title"]
+        or category != row["category"]
+        or cleaned_tags != existing_tags
+        or summary != row["summary"]
+    )
+    if content_changed or not row["embedding"]:
+        vectors, _ = embed_texts(
+            [format_note_for_embedding(title, category, cleaned_tags, summary)],
+            task_type="RETRIEVAL_DOCUMENT",
+        )
+        emb_json = serialize_embedding(vectors[0] if vectors else None)
+    else:
+        emb_json = row["embedding"]
+
+    new_saved = int(payload.saved) if payload.saved is not None else row["saved"]
+    with closing(get_connection()) as conn:
         conn.execute(
             """
             UPDATE notes
             SET title = ?, category = ?, tags = ?, updated = ?, saved = ?, summary = ?, embedding = ?
-            WHERE id = ?
+            WHERE id = ? AND user_id = ?
             """,
             (
                 title,
@@ -267,37 +425,49 @@ def update_note(note_id: int, payload: NoteUpdate):
                 summary,
                 emb_json,
                 note_id,
+                current_user["id"],
             ),
         )
         conn.commit()
         updated_row = conn.execute(
-            "SELECT * FROM notes WHERE id = ?", (note_id,)
+            "SELECT * FROM notes WHERE id = ? AND user_id = ?",
+            (note_id, current_user["id"]),
         ).fetchone()
 
     return row_to_note(updated_row)
 
 
 @app.patch("/api/notes/{note_id}/bookmark")
-def toggle_bookmark(note_id: int):
+def toggle_bookmark(note_id: int, current_user: dict = Depends(get_current_user)):
     with closing(get_connection()) as conn:
-        row = conn.execute("SELECT * FROM notes WHERE id = ?", (note_id,)).fetchone()
+        row = conn.execute(
+            "SELECT * FROM notes WHERE id = ? AND user_id = ?",
+            (note_id, current_user["id"]),
+        ).fetchone()
         if row is None:
             raise HTTPException(status_code=404, detail="Note not found")
 
         new_saved = 0 if row["saved"] else 1
-        conn.execute("UPDATE notes SET saved = ? WHERE id = ?", (new_saved, note_id))
+        conn.execute(
+            "UPDATE notes SET saved = ? WHERE id = ? AND user_id = ?",
+            (new_saved, note_id, current_user["id"]),
+        )
         conn.commit()
         updated_row = conn.execute(
-            "SELECT * FROM notes WHERE id = ?", (note_id,)
+            "SELECT * FROM notes WHERE id = ? AND user_id = ?",
+            (note_id, current_user["id"]),
         ).fetchone()
 
     return row_to_note(updated_row)
 
 
 @app.delete("/api/notes/{note_id}")
-def delete_note(note_id: int):
+def delete_note(note_id: int, current_user: dict = Depends(get_current_user)):
     with closing(get_connection()) as conn:
-        cursor = conn.execute("DELETE FROM notes WHERE id = ?", (note_id,))
+        cursor = conn.execute(
+            "DELETE FROM notes WHERE id = ? AND user_id = ?",
+            (note_id, current_user["id"]),
+        )
         conn.commit()
 
     if cursor.rowcount == 0:
@@ -307,9 +477,16 @@ def delete_note(note_id: int):
 
 
 @app.get("/api/notes/{note_id}/related")
-def get_related_notes(note_id: int, limit: int = Query(default=3, ge=1, le=6)):
+def get_related_notes(
+    note_id: int,
+    limit: int = Query(default=3, ge=1, le=6),
+    current_user: dict = Depends(get_current_user),
+):
     with closing(get_connection()) as conn:
-        rows = conn.execute("SELECT * FROM notes ORDER BY id DESC").fetchall()
+        rows = conn.execute(
+            "SELECT * FROM notes WHERE user_id = ? ORDER BY id DESC",
+            (current_user["id"],),
+        ).fetchall()
 
     all_notes = [
         {
@@ -333,16 +510,28 @@ def get_related_notes(note_id: int, limit: int = Query(default=3, ge=1, le=6)):
 # ---------- Documents, Chunks, Summaries & Export ----------
 
 @app.get("/api/documents")
-def list_documents():
+def list_documents(current_user: dict = Depends(get_current_user)):
     with closing(get_connection()) as conn:
-        rows = conn.execute("SELECT * FROM documents ORDER BY id DESC").fetchall()
+        rows = conn.execute(
+            "SELECT * FROM documents WHERE user_id = ? ORDER BY id DESC",
+            (current_user["id"],),
+        ).fetchall()
     return [row_to_document(row) for row in rows]
 
 
 @app.post("/api/upload", status_code=201)
-async def upload_document(file: UploadFile = File(...)):
+async def upload_document(
+    file: UploadFile = File(...),
+    current_user: dict = Depends(get_current_user),
+):
     safe_name = Path(file.filename or "document.txt").name
-    data = await file.read()
+    data = await file.read(MAX_UPLOAD_BYTES + 1)
+    if len(data) > MAX_UPLOAD_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail="File exceeds the 10 MB upload limit.",
+        )
+
     text, file_type = extract_text_from_bytes(safe_name, data)
     chunks = chunk_text(text)
 
@@ -357,10 +546,17 @@ async def upload_document(file: UploadFile = File(...)):
     with closing(get_connection()) as conn:
         cursor = conn.execute(
             """
-            INSERT INTO documents (filename, file_type, char_count, chunk_count, uploaded)
-            VALUES (?, ?, ?, ?, ?)
+            INSERT INTO documents (filename, file_type, char_count, chunk_count, uploaded, user_id)
+            VALUES (?, ?, ?, ?, ?, ?)
             """,
-            (safe_name, file_type, len(text), len(chunks), uploaded),
+            (
+                safe_name,
+                file_type,
+                len(text),
+                len(chunks),
+                uploaded,
+                current_user["id"],
+            ),
         )
         doc_id = cursor.lastrowid
         conn.executemany(
@@ -375,7 +571,8 @@ async def upload_document(file: UploadFile = File(...)):
         )
         conn.commit()
         row = conn.execute(
-            "SELECT * FROM documents WHERE id = ?", (doc_id,)
+            "SELECT * FROM documents WHERE id = ? AND user_id = ?",
+            (doc_id, current_user["id"]),
         ).fetchone()
 
     result = row_to_document(row)
@@ -384,9 +581,12 @@ async def upload_document(file: UploadFile = File(...)):
 
 
 @app.delete("/api/documents/{doc_id}")
-def delete_document(doc_id: int):
+def delete_document(doc_id: int, current_user: dict = Depends(get_current_user)):
     with closing(get_connection()) as conn:
-        cursor = conn.execute("DELETE FROM documents WHERE id = ?", (doc_id,))
+        cursor = conn.execute(
+            "DELETE FROM documents WHERE id = ? AND user_id = ?",
+            (doc_id, current_user["id"]),
+        )
         conn.commit()
 
     if cursor.rowcount == 0:
@@ -396,21 +596,26 @@ def delete_document(doc_id: int):
 
 
 @app.get("/api/documents/{doc_id}/chunks")
-def get_document_chunks(doc_id: int):
+def get_document_chunks(
+    doc_id: int,
+    current_user: dict = Depends(get_current_user),
+):
     with closing(get_connection()) as conn:
         doc_row = conn.execute(
-            "SELECT * FROM documents WHERE id = ?", (doc_id,)
+            "SELECT * FROM documents WHERE id = ? AND user_id = ?",
+            (doc_id, current_user["id"]),
         ).fetchone()
         if doc_row is None:
             raise HTTPException(status_code=404, detail="Document not found")
         chunk_rows = conn.execute(
             """
-            SELECT id, chunk_index, content, embedding
-            FROM document_chunks
-            WHERE document_id = ?
-            ORDER BY chunk_index ASC
+            SELECT c.id, c.chunk_index, c.content, c.embedding
+            FROM document_chunks c
+            JOIN documents d ON d.id = c.document_id
+            WHERE c.document_id = ? AND d.user_id = ?
+            ORDER BY c.chunk_index ASC
             """,
-            (doc_id,),
+            (doc_id, current_user["id"]),
         ).fetchall()
 
     return {
@@ -428,22 +633,27 @@ def get_document_chunks(doc_id: int):
 
 
 @app.post("/api/documents/{doc_id}/summarize")
-def summarize_document(doc_id: int):
+def summarize_document(
+    doc_id: int,
+    current_user: dict = Depends(get_current_user),
+):
     with closing(get_connection()) as conn:
         doc_row = conn.execute(
-            "SELECT * FROM documents WHERE id = ?", (doc_id,)
+            "SELECT * FROM documents WHERE id = ? AND user_id = ?",
+            (doc_id, current_user["id"]),
         ).fetchone()
         if doc_row is None:
             raise HTTPException(status_code=404, detail="Document not found")
         chunk_rows = conn.execute(
             """
-            SELECT chunk_index, content
-            FROM document_chunks
-            WHERE document_id = ?
-            ORDER BY chunk_index ASC
+            SELECT c.chunk_index, c.content
+            FROM document_chunks c
+            JOIN documents d ON d.id = c.document_id
+            WHERE c.document_id = ? AND d.user_id = ?
+            ORDER BY c.chunk_index ASC
             LIMIT 10
             """,
-            (doc_id,),
+            (doc_id, current_user["id"]),
         ).fetchall()
 
     if not chunk_rows:
@@ -491,10 +701,16 @@ def summarize_document(doc_id: int):
 
 
 @app.get("/api/export")
-def export_workspace():
+def export_workspace(current_user: dict = Depends(get_current_user)):
     with closing(get_connection()) as conn:
-        note_rows = conn.execute("SELECT * FROM notes ORDER BY id DESC").fetchall()
-        doc_rows = conn.execute("SELECT * FROM documents ORDER BY id DESC").fetchall()
+        note_rows = conn.execute(
+            "SELECT * FROM notes WHERE user_id = ? ORDER BY id DESC",
+            (current_user["id"],),
+        ).fetchall()
+        doc_rows = conn.execute(
+            "SELECT * FROM documents WHERE user_id = ? ORDER BY id DESC",
+            (current_user["id"],),
+        ).fetchall()
 
     payload = {
         "exported_at": now_str(),
@@ -511,7 +727,10 @@ def export_workspace():
 
 
 @app.post("/api/import")
-def import_workspace(payload: ImportRequest):
+def import_workspace(
+    payload: ImportRequest,
+    current_user: dict = Depends(get_current_user),
+):
     if not payload.notes:
         raise HTTPException(
             status_code=400,
@@ -525,7 +744,8 @@ def import_workspace(payload: ImportRequest):
 
     with closing(get_connection()) as conn:
         existing_rows = conn.execute(
-            "SELECT id, title FROM notes ORDER BY id ASC"
+            "SELECT id, title FROM notes WHERE user_id = ? ORDER BY id ASC",
+            (current_user["id"],),
         ).fetchall()
     existing_by_title = {
         row["title"].strip().lower(): row["id"] for row in existing_rows
@@ -602,8 +822,8 @@ def import_workspace(payload: ImportRequest):
         ):
             conn.execute(
                 """
-                INSERT INTO notes (title, category, tags, updated, saved, summary, embedding)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO notes (title, category, tags, updated, saved, summary, embedding, user_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     title,
@@ -613,6 +833,7 @@ def import_workspace(payload: ImportRequest):
                     saved_int,
                     summary,
                     serialize_embedding(vector),
+                    current_user["id"],
                 ),
             )
 
@@ -630,7 +851,7 @@ def import_workspace(payload: ImportRequest):
                 UPDATE notes
                 SET title = ?, category = ?, tags = ?, updated = ?, saved = ?, summary = ?,
                     embedding = COALESCE(?, embedding)
-                WHERE id = ?
+                WHERE id = ? AND user_id = ?
                 """,
                 (
                     title,
@@ -641,6 +862,7 @@ def import_workspace(payload: ImportRequest):
                     summary,
                     serialize_embedding(vector),
                     note_id,
+                    current_user["id"],
                 ),
             )
         conn.commit()
@@ -662,7 +884,10 @@ def import_workspace(payload: ImportRequest):
 
 
 @app.post("/api/embeddings/reindex")
-def reindex_embeddings(force: bool = Query(default=False)):
+def reindex_embeddings(
+    force: bool = Query(default=False),
+    current_user: dict = Depends(get_current_user),
+):
     if not is_gemini_configured():
         raise HTTPException(
             status_code=400,
@@ -671,17 +896,20 @@ def reindex_embeddings(force: bool = Query(default=False)):
 
     with closing(get_connection()) as conn:
         note_query = (
-            "SELECT * FROM notes"
+            "SELECT * FROM notes WHERE user_id = ?"
             if force
-            else "SELECT * FROM notes WHERE embedding IS NULL"
+            else "SELECT * FROM notes WHERE user_id = ? AND embedding IS NULL"
         )
-        chunk_query = (
-            "SELECT id, content FROM document_chunks"
-            if force
-            else "SELECT id, content FROM document_chunks WHERE embedding IS NULL"
-        )
-        note_rows = conn.execute(note_query).fetchall()
-        chunk_rows = conn.execute(chunk_query).fetchall()
+        chunk_query = """
+            SELECT c.id, c.content
+            FROM document_chunks c
+            JOIN documents d ON d.id = c.document_id
+            WHERE d.user_id = ?
+        """
+        if not force:
+            chunk_query += " AND c.embedding IS NULL"
+        note_rows = conn.execute(note_query, (current_user["id"],)).fetchall()
+        chunk_rows = conn.execute(chunk_query, (current_user["id"],)).fetchall()
 
     notes_indexed = 0
     chunks_indexed = 0
@@ -700,8 +928,8 @@ def reindex_embeddings(force: bool = Query(default=False)):
             for row, vec in zip(note_rows, note_vecs):
                 if vec is not None:
                     conn.execute(
-                        "UPDATE notes SET embedding = ? WHERE id = ?",
-                        (serialize_embedding(vec), row["id"]),
+                        "UPDATE notes SET embedding = ? WHERE id = ? AND user_id = ?",
+                        (serialize_embedding(vec), row["id"], current_user["id"]),
                     )
                     notes_indexed += 1
             conn.commit()
@@ -714,20 +942,45 @@ def reindex_embeddings(force: bool = Query(default=False)):
             for row, vec in zip(chunk_rows, chunk_vecs):
                 if vec is not None:
                     conn.execute(
-                        "UPDATE document_chunks SET embedding = ? WHERE id = ?",
-                        (serialize_embedding(vec), row["id"]),
+                        """
+                        UPDATE document_chunks SET embedding = ?
+                        WHERE id = ? AND document_id IN (
+                            SELECT id FROM documents WHERE user_id = ?
+                        )
+                        """,
+                        (
+                            serialize_embedding(vec),
+                            row["id"],
+                            current_user["id"],
+                        ),
                     )
                     chunks_indexed += 1
             conn.commit()
 
     with closing(get_connection()) as conn:
-        notes_count = conn.execute("SELECT COUNT(*) FROM notes").fetchone()[0]
-        embedded_notes = conn.execute(
-            "SELECT COUNT(*) FROM notes WHERE embedding IS NOT NULL"
+        notes_count = conn.execute(
+            "SELECT COUNT(*) FROM notes WHERE user_id = ?",
+            (current_user["id"],),
         ).fetchone()[0]
-        chunks_count = conn.execute("SELECT COUNT(*) FROM document_chunks").fetchone()[0]
+        embedded_notes = conn.execute(
+            "SELECT COUNT(*) FROM notes WHERE user_id = ? AND embedding IS NOT NULL",
+            (current_user["id"],),
+        ).fetchone()[0]
+        chunks_count = conn.execute(
+            """
+            SELECT COUNT(*) FROM document_chunks c
+            JOIN documents d ON d.id = c.document_id
+            WHERE d.user_id = ?
+            """,
+            (current_user["id"],),
+        ).fetchone()[0]
         embedded_chunks = conn.execute(
-            "SELECT COUNT(*) FROM document_chunks WHERE embedding IS NOT NULL"
+            """
+            SELECT COUNT(*) FROM document_chunks c
+            JOIN documents d ON d.id = c.document_id
+            WHERE d.user_id = ? AND c.embedding IS NOT NULL
+            """,
+            (current_user["id"],),
         ).fetchone()[0]
 
     return {
@@ -745,7 +998,10 @@ def reindex_embeddings(force: bool = Query(default=False)):
 # ---------- Interactive Study Mode ----------
 
 @app.post("/api/study/generate")
-def generate_study_set(payload: StudyRequest):
+def generate_study_set(
+    payload: StudyRequest,
+    current_user: dict = Depends(get_current_user),
+):
     if payload.scope == "document" and payload.document_id is None:
         raise HTTPException(
             status_code=400, detail="Select a document for document-scoped study sets."
@@ -760,7 +1016,10 @@ def generate_study_set(payload: StudyRequest):
 
     with closing(get_connection()) as conn:
         if payload.scope in {"all", "notes", "category"}:
-            rows = conn.execute("SELECT * FROM notes ORDER BY id DESC").fetchall()
+            rows = conn.execute(
+                "SELECT * FROM notes WHERE user_id = ? ORDER BY id DESC",
+                (current_user["id"],),
+            ).fetchall()
             if payload.scope == "category":
                 target_cat = payload.category.strip().lower()
                 rows = [r for r in rows if r["category"].lower() == target_cat]
@@ -786,7 +1045,8 @@ def generate_study_set(payload: StudyRequest):
         if payload.scope in {"all", "documents", "document"}:
             if payload.scope == "document":
                 doc_row = conn.execute(
-                    "SELECT filename FROM documents WHERE id = ?", (payload.document_id,)
+                    "SELECT filename FROM documents WHERE id = ? AND user_id = ?",
+                    (payload.document_id, current_user["id"]),
                 ).fetchone()
                 if doc_row is None:
                     raise HTTPException(status_code=404, detail="Selected document not found")
@@ -796,11 +1056,11 @@ def generate_study_set(payload: StudyRequest):
                     SELECT c.chunk_index, c.content, d.filename
                     FROM document_chunks c
                     JOIN documents d ON d.id = c.document_id
-                    WHERE c.document_id = ?
+                    WHERE c.document_id = ? AND d.user_id = ?
                     ORDER BY c.chunk_index ASC
                     LIMIT 12
                     """,
-                    (payload.document_id,),
+                    (payload.document_id, current_user["id"]),
                 ).fetchall()
             else:
                 if payload.scope == "documents":
@@ -810,9 +1070,11 @@ def generate_study_set(payload: StudyRequest):
                     SELECT c.chunk_index, c.content, d.filename
                     FROM document_chunks c
                     JOIN documents d ON d.id = c.document_id
+                    WHERE d.user_id = ?
                     ORDER BY c.document_id DESC, c.chunk_index ASC
                     LIMIT 8
-                    """
+                    """,
+                    (current_user["id"],),
                 ).fetchall()
 
             for c in chunk_rows:
@@ -864,7 +1126,7 @@ def generate_study_set(payload: StudyRequest):
 # ---------- Persistent Chat Sessions & Scoped Hybrid RAG ----------
 
 @app.get("/api/chat/sessions")
-def list_chat_sessions():
+def list_chat_sessions(current_user: dict = Depends(get_current_user)):
     with closing(get_connection()) as conn:
         rows = conn.execute(
             """
@@ -872,42 +1134,51 @@ def list_chat_sessions():
                    COUNT(m.id) AS message_count
             FROM chat_sessions s
             LEFT JOIN chat_messages m ON m.session_id = s.id
+            WHERE s.user_id = ?
             GROUP BY s.id
             ORDER BY s.updated_at DESC, s.id DESC
-            """
+            """,
+            (current_user["id"],),
         ).fetchall()
     return [row_to_session(row) for row in rows]
 
 
 @app.post("/api/chat/sessions", status_code=201)
-def create_chat_session(payload: SessionCreate):
+def create_chat_session(
+    payload: SessionCreate,
+    current_user: dict = Depends(get_current_user),
+):
     title = payload.title.strip() or "New Chat"
     stamp = now_str()
     with closing(get_connection()) as conn:
         cursor = conn.execute(
             """
-            INSERT INTO chat_sessions (title, created_at, updated_at)
-            VALUES (?, ?, ?)
+            INSERT INTO chat_sessions (title, created_at, updated_at, user_id)
+            VALUES (?, ?, ?, ?)
             """,
-            (title, stamp, stamp),
+            (title, stamp, stamp, current_user["id"]),
         )
         conn.commit()
         row = conn.execute(
             """
             SELECT s.id, s.title, s.created_at, s.updated_at, 0 AS message_count
             FROM chat_sessions s
-            WHERE s.id = ?
+            WHERE s.id = ? AND s.user_id = ?
             """,
-            (cursor.lastrowid,),
+            (cursor.lastrowid, current_user["id"]),
         ).fetchone()
     return row_to_session(row)
 
 
 @app.get("/api/chat/sessions/{session_id}/messages")
-def get_session_messages(session_id: int):
+def get_session_messages(
+    session_id: int,
+    current_user: dict = Depends(get_current_user),
+):
     with closing(get_connection()) as conn:
         exists = conn.execute(
-            "SELECT id FROM chat_sessions WHERE id = ?", (session_id,)
+            "SELECT id FROM chat_sessions WHERE id = ? AND user_id = ?",
+            (session_id, current_user["id"]),
         ).fetchone()
         if exists is None:
             raise HTTPException(status_code=404, detail="Chat session not found")
@@ -919,10 +1190,14 @@ def get_session_messages(session_id: int):
 
 
 @app.delete("/api/chat/sessions/{session_id}")
-def delete_chat_session(session_id: int):
+def delete_chat_session(
+    session_id: int,
+    current_user: dict = Depends(get_current_user),
+):
     with closing(get_connection()) as conn:
         cursor = conn.execute(
-            "DELETE FROM chat_sessions WHERE id = ?", (session_id,)
+            "DELETE FROM chat_sessions WHERE id = ? AND user_id = ?",
+            (session_id, current_user["id"]),
         )
         conn.commit()
     if cursor.rowcount == 0:
@@ -931,7 +1206,10 @@ def delete_chat_session(session_id: int):
 
 
 @app.post("/api/chat")
-def chat_with_notes(payload: ChatRequest):
+def chat_with_notes(
+    payload: ChatRequest,
+    current_user: dict = Depends(get_current_user),
+):
     prompt = payload.message.strip()
     if not prompt:
         raise HTTPException(status_code=400, detail="Message cannot be empty.")
@@ -946,9 +1224,25 @@ def chat_with_notes(payload: ChatRequest):
     auto_title = prompt[:52] + ("..." if len(prompt) > 52 else "")
 
     with closing(get_connection()) as conn:
+        scope_label = {
+            "all": "All saved notes and uploaded documents",
+            "notes": "Saved notes only",
+            "documents": "Uploaded documents only",
+        }.get(payload.scope, "All saved notes and uploaded documents")
+
+        if payload.scope == "document" and payload.document_id is not None:
+            doc_row = conn.execute(
+                "SELECT filename FROM documents WHERE id = ? AND user_id = ?",
+                (payload.document_id, current_user["id"]),
+            ).fetchone()
+            if doc_row is None:
+                raise HTTPException(status_code=404, detail="Selected document not found")
+            scope_label = f'Document "{doc_row["filename"]}"'
+
         if payload.session_id is not None:
             session_row = conn.execute(
-                "SELECT * FROM chat_sessions WHERE id = ?", (payload.session_id,)
+                "SELECT * FROM chat_sessions WHERE id = ? AND user_id = ?",
+                (payload.session_id, current_user["id"]),
             ).fetchone()
             if session_row is None:
                 raise HTTPException(status_code=404, detail="Chat session not found")
@@ -962,17 +1256,20 @@ def chat_with_notes(payload: ChatRequest):
         else:
             cursor = conn.execute(
                 """
-                INSERT INTO chat_sessions (title, created_at, updated_at)
-                VALUES (?, ?, ?)
+                INSERT INTO chat_sessions (title, created_at, updated_at, user_id)
+                VALUES (?, ?, ?, ?)
                 """,
-                (auto_title, stamp, stamp),
+                (auto_title, stamp, stamp, current_user["id"]),
             )
             conn.commit()
             session_id = cursor.lastrowid
             session_title = auto_title
             history = []
 
-        raw_notes = conn.execute("SELECT * FROM notes ORDER BY id DESC").fetchall()
+        raw_notes = conn.execute(
+            "SELECT * FROM notes WHERE user_id = ? ORDER BY id DESC",
+            (current_user["id"],),
+        ).fetchall()
         note_rows = [
             {
                 "id": r["id"],
@@ -990,24 +1287,12 @@ def chat_with_notes(payload: ChatRequest):
             SELECT c.id, c.document_id, c.chunk_index, c.content, c.embedding, d.filename
             FROM document_chunks c
             JOIN documents d ON d.id = c.document_id
+            WHERE d.user_id = ?
             ORDER BY c.document_id DESC, c.chunk_index ASC
-            """
+            """,
+            (current_user["id"],),
         ).fetchall()
         chunk_rows = [dict(r) for r in raw_chunks]
-
-        scope_label = {
-            "all": "All saved notes and uploaded documents",
-            "notes": "Saved notes only",
-            "documents": "Uploaded documents only",
-        }.get(payload.scope, "All saved notes and uploaded documents")
-
-        if payload.scope == "document" and payload.document_id is not None:
-            doc_row = conn.execute(
-                "SELECT filename FROM documents WHERE id = ?", (payload.document_id,)
-            ).fetchone()
-            if doc_row is None:
-                raise HTTPException(status_code=404, detail="Selected document not found")
-            scope_label = f'Document "{doc_row["filename"]}"'
 
     context_items, retrieval_mode, had_direct_match = retrieve_context(
         note_rows=note_rows,
@@ -1053,13 +1338,19 @@ def chat_with_notes(payload: ChatRequest):
         if session_title == "New Chat":
             session_title = auto_title
             conn.execute(
-                "UPDATE chat_sessions SET title = ?, updated_at = ? WHERE id = ?",
-                (session_title, stamp, session_id),
+                """
+                UPDATE chat_sessions SET title = ?, updated_at = ?
+                WHERE id = ? AND user_id = ?
+                """,
+                (session_title, stamp, session_id, current_user["id"]),
             )
         else:
             conn.execute(
-                "UPDATE chat_sessions SET updated_at = ? WHERE id = ?",
-                (stamp, session_id),
+                """
+                UPDATE chat_sessions SET updated_at = ?
+                WHERE id = ? AND user_id = ?
+                """,
+                (stamp, session_id, current_user["id"]),
             )
 
         user_cur = conn.execute(

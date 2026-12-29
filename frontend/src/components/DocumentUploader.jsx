@@ -8,6 +8,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react'
+import { authFetch } from '../lib/auth'
 
 export default function DocumentUploader({ onNoteCreated, onAskDocument }) {
   const [documents, setDocuments] = useState([])
@@ -27,7 +28,7 @@ export default function DocumentUploader({ onNoteCreated, onAskDocument }) {
 
   const loadDocuments = async () => {
     try {
-      const res = await fetch('/api/documents')
+      const res = await authFetch('/api/documents')
       if (!res.ok) throw new Error('Failed to load uploaded documents.')
       const data = await res.json()
       setDocuments(Array.isArray(data) ? data : [])
@@ -58,7 +59,7 @@ export default function DocumentUploader({ onNoteCreated, onAskDocument }) {
     formData.append('file', file)
 
     try {
-      const res = await fetch('/api/upload', { method: 'POST', body: formData })
+      const res = await authFetch('/api/upload', { method: 'POST', body: formData })
       const data = await res.json()
       if (!res.ok) throw new Error(data.detail || 'Upload failed.')
       setDocuments((prev) => [data, ...prev])
@@ -80,7 +81,7 @@ export default function DocumentUploader({ onNoteCreated, onAskDocument }) {
 
   const handleDelete = async (id, filename) => {
     try {
-      const res = await fetch(`/api/documents/${id}`, { method: 'DELETE' })
+      const res = await authFetch(`/api/documents/${id}`, { method: 'DELETE' })
       if (!res.ok) throw new Error('Could not delete document.')
       setDocuments((prev) => prev.filter((doc) => doc.id !== id))
       if (selectedDocId === id) {
@@ -111,7 +112,7 @@ export default function DocumentUploader({ onNoteCreated, onAskDocument }) {
     setStatus(null)
 
     try {
-      const res = await fetch(`/api/documents/${docId}/chunks`)
+      const res = await authFetch(`/api/documents/${docId}/chunks`)
       const data = await res.json()
       if (!res.ok) throw new Error(data.detail || 'Could not load passages.')
       setChunks(Array.isArray(data.chunks) ? data.chunks : [])
@@ -127,7 +128,7 @@ export default function DocumentUploader({ onNoteCreated, onAskDocument }) {
     setSummarizingId(docId)
     setStatus(null)
     try {
-      const res = await fetch(`/api/documents/${docId}/summarize`, {
+      const res = await authFetch(`/api/documents/${docId}/summarize`, {
         method: 'POST',
       })
       const data = await res.json()
@@ -147,7 +148,7 @@ export default function DocumentUploader({ onNoteCreated, onAskDocument }) {
     setStatus(null)
 
     try {
-      const res = await fetch('/api/notes', {
+      const res = await authFetch('/api/notes', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

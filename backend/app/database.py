@@ -69,7 +69,7 @@ def ensure_column(
     column: str,
     definition: str,
 ) -> None:
-    if table not in {"notes", "document_chunks"}:
+    if table not in {"notes", "documents", "document_chunks", "chat_sessions"}:
         raise ValueError(f"Unsupported migration table: {table}")
     existing = {
         row["name"]
@@ -213,10 +213,49 @@ def init_db() -> None:
             )
             """
         )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS users (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                email TEXT NOT NULL UNIQUE,
+                password_hash TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )
+            """
+        )
 
         # Safe in-place migration for existing brainspace.db files
         ensure_column(conn, "notes", "embedding", "TEXT")
         ensure_column(conn, "document_chunks", "embedding", "TEXT")
+        ensure_column(
+            conn,
+            "notes",
+            "user_id",
+            "INTEGER REFERENCES users(id) ON DELETE CASCADE",
+        )
+        ensure_column(
+            conn,
+            "documents",
+            "user_id",
+            "INTEGER REFERENCES users(id) ON DELETE CASCADE",
+        )
+        ensure_column(
+            conn,
+            "chat_sessions",
+            "user_id",
+            "INTEGER REFERENCES users(id) ON DELETE CASCADE",
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_notes_user_id ON notes(user_id)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_documents_user_id ON documents(user_id)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_chat_sessions_user_id "
+            "ON chat_sessions(user_id)"
+        )
 
         count = conn.execute("SELECT COUNT(*) FROM notes").fetchone()[0]
         if count == 0:
