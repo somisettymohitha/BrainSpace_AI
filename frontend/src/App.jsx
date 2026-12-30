@@ -32,8 +32,10 @@ import {
 } from 'lucide-react'
 import DocumentUploader from './components/DocumentUploader'
 import AuthScreen from './components/AuthScreen'
+import MarkdownText from './components/MarkdownText'
 import StudyTab from './components/StudyTab'
 import { authFetch, clearToken, getToken } from './lib/auth'
+import { streamChat } from './lib/chatStream'
 
 const NAV_ITEMS = [
   { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
@@ -69,126 +71,6 @@ async function parseError(response, fallback) {
   }
 }
 
-// Lightweight safe JSX Markdown renderer (no extra packages needed)
-function renderInline(text, keyPrefix) {
-  const parts = text.split(/(\*\*[^*]+\*\*|`[^`]+`)/g)
-  return parts.map((part, idx) => {
-    if (part.startsWith('**') && part.endsWith('**')) {
-      return (
-        <strong key={`${keyPrefix}-${idx}`} className="font-semibold text-white">
-          {part.slice(2, -2)}
-        </strong>
-      )
-    }
-    if (part.startsWith('`') && part.endsWith('`')) {
-      return (
-        <code
-          key={`${keyPrefix}-${idx}`}
-          className="rounded bg-slate-950/80 px-1.5 py-0.5 text-[12px] font-mono text-indigo-200 border border-slate-700/70"
-        >
-          {part.slice(1, -1)}
-        </code>
-      )
-    }
-    return part
-  })
-}
-
-function FormattedMessage({ text }) {
-  const segments = String(text || '').split(/(```[\s\S]*?```)/g)
-
-  return (
-    <div className="space-y-2 text-sm leading-relaxed">
-      {segments.map((segment, segIdx) => {
-        if (segment.startsWith('```') && segment.endsWith('```')) {
-          const inner = segment.slice(3, -3).replace(/^[a-zA-Z0-9_-]*\n/, '')
-          return (
-            <pre
-              key={`code-${segIdx}`}
-              className="overflow-x-auto rounded-xl border border-slate-700/70 bg-slate-950/90 p-3 text-xs font-mono text-slate-200"
-            >
-              <code>{inner.trimEnd()}</code>
-            </pre>
-          )
-        }
-
-        const lines = segment.split('\n')
-        const blocks = []
-        let listItems = []
-        let listType = null
-
-        const flushList = (key) => {
-          if (!listItems.length) return
-          const Tag = listType === 'ol' ? 'ol' : 'ul'
-          blocks.push(
-            <Tag
-              key={key}
-              className={`space-y-1 pl-5 ${
-                listType === 'ol' ? 'list-decimal' : 'list-disc'
-              }`}
-            >
-              {listItems.map((item, idx) => (
-                <li key={idx}>{renderInline(item, `${key}-${idx}`)}</li>
-              ))}
-            </Tag>
-          )
-          listItems = []
-          listType = null
-        }
-
-        lines.forEach((rawLine, lineIdx) => {
-          const line = rawLine.trim()
-          if (!line) {
-            flushList(`list-${segIdx}-${lineIdx}`)
-            return
-          }
-
-          const bulletMatch = line.match(/^[-*]\s+(.*)$/)
-          const numMatch = line.match(/^\d+\.\s+(.*)$/)
-
-          if (bulletMatch) {
-            if (listType && listType !== 'ul') flushList(`list-${segIdx}-${lineIdx}-sw`)
-            listType = 'ul'
-            listItems.push(bulletMatch[1])
-            return
-          }
-
-          if (numMatch) {
-            if (listType && listType !== 'ol') flushList(`list-${segIdx}-${lineIdx}-sw`)
-            listType = 'ol'
-            listItems.push(numMatch[1])
-            return
-          }
-
-          flushList(`list-${segIdx}-${lineIdx}`)
-
-          const headingMatch = line.match(/^(#{1,3})\s+(.*)$/)
-          if (headingMatch) {
-            blocks.push(
-              <h4
-                key={`h-${segIdx}-${lineIdx}`}
-                className="font-semibold text-white pt-1"
-              >
-                {renderInline(headingMatch[2], `h-${segIdx}-${lineIdx}`)}
-              </h4>
-            )
-            return
-          }
-
-          blocks.push(
-            <p key={`p-${segIdx}-${lineIdx}`}>
-              {renderInline(line, `p-${segIdx}-${lineIdx}`)}
-            </p>
-          )
-        })
-
-        flushList(`list-${segIdx}-end`)
-        return <div key={`seg-${segIdx}`} className="space-y-2">{blocks}</div>
-      })}
-    </div>
-  )
-}
-
 export default function App() {
   const [activeTab, setActiveTab] = useState('dashboard')
   const [currentUser, setCurrentUser] = useState(null)
@@ -197,6 +79,8 @@ export default function App() {
   const [documents, setDocuments] = useState([])
   const [searchQuery, setSearchQuery] = useState('')
   const [selectedCategory, setSelectedCategory] = useState('All')
+  const [selectedTag, setSelectedTag] = useState('All')
+  const [sortBy, setSortBy] = useState('newest')
 
   const [loadingNotes, setLoadingNotes] = useState(true)
   const [backendStatus, setBackendStatus] = useState('checking')
@@ -209,7 +93,10 @@ export default function App() {
   const [newCategory, setNewCategory] = useState('AI Concepts')
   const [newTags, setNewTags] = useState('')
   const [newSummary, setNewSummary] = useState('')
+  const [noteViewMode, setNoteViewMode] = useState('write')
   const [savingNote, setSavingNote] = useState(false)
+  const [suggestingNote, setSuggestingNote] = useState(false)
+  const [suggestStatus, setSuggestStatus] = useState(null)
   const [modalError, setModalError] = useState('')
   const [deletingId, setDeletingId] = useState(null)
 
@@ -403,6 +290,34 @@ export default function App() {
     })
   }, [notes, searchQuery, activeTab, activeCategory])
 
+  const availableTags = useMemo(() => {
+    const tags = new Set()
+    notes.forEach((note) => (note.tags || []).forEach((tag) => tags.add(tag)))
+    return ['All', ...Array.from(tags).sort((a, b) => a.localeCompare(b))]
+  }, [notes])
+
+  const activeTag = availableTags.includes(selectedTag) ? selectedTag : 'All'
+
+  const visibleNotes = useMemo(() => {
+    const base =
+      activeTag === 'All'
+        ? filteredNotes
+        : filteredNotes.filter((note) =>
+            (note.tags || []).some(
+              (tag) => tag.toLowerCase() === activeTag.toLowerCase()
+            )
+          )
+    const sorted = [...base]
+    if (sortBy === 'az') {
+      sorted.sort((a, b) => a.title.localeCompare(b.title))
+    } else if (sortBy === 'updated') {
+      sorted.sort((a, b) => (b.updated || '').localeCompare(a.updated || ''))
+    } else {
+      sorted.sort((a, b) => b.id - a.id)
+    }
+    return sorted
+  }, [filteredNotes, activeTag, sortBy])
+
   const savedCount = notes.filter((n) => n.saved).length
   const categoriesCount = new Set(notes.map((n) => n.category)).size
 
@@ -413,6 +328,8 @@ export default function App() {
     setNewTags('')
     setNewSummary('')
     setModalError('')
+    setNoteViewMode('write')
+    setSuggestStatus(null)
     setShowModal(true)
   }
 
@@ -423,6 +340,8 @@ export default function App() {
     setNewTags(note.tags.join(', '))
     setNewSummary(note.summary)
     setModalError('')
+    setNoteViewMode('write')
+    setSuggestStatus(null)
     setShowModal(true)
   }
 
@@ -439,6 +358,8 @@ export default function App() {
     setNewTags('AI, Gemini')
     setNewSummary(msg.text)
     setModalError('')
+    setNoteViewMode('write')
+    setSuggestStatus(null)
     setShowModal(true)
   }
 
@@ -446,6 +367,7 @@ export default function App() {
     setShowModal(false)
     setEditingNote(null)
     setModalError('')
+    setSuggestStatus(null)
   }
 
   async function handleOpenRelated(note) {
@@ -561,9 +483,66 @@ export default function App() {
     }
   }
 
+  async function handleAutoSuggestNote() {
+    if (!newSummary.trim()) {
+      setSuggestStatus({
+        type: 'error',
+        text: 'Add note text first before running Auto-Tag & Polish.',
+      })
+      return
+    }
+    if (newSummary.length > 12000) {
+      setSuggestStatus({
+        type: 'error',
+        text: 'Note content must be 12,000 characters or fewer to polish.',
+      })
+      return
+    }
+
+    setSuggestingNote(true)
+    setSuggestStatus(null)
+    try {
+      const res = await authFetch('/api/notes/suggest', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: newTitle,
+          category: newCategory,
+          summary: newSummary,
+        }),
+      })
+      const data = await res.json()
+      if (!res.ok) {
+        throw new Error(data.detail || 'Could not generate suggestions.')
+      }
+
+      setNewTitle((prev) =>
+        prev.trim() ? prev : data.suggested_title || prev
+      )
+      setNewTags(Array.isArray(data.tags) ? data.tags.join(', ') : newTags)
+      setNewSummary(data.summary || newSummary)
+      setSuggestStatus({
+        type: 'success',
+        text:
+          data.mode === 'gemini'
+            ? 'Tags generated and note polished with Gemini.'
+            : 'Suggested tags via keyword fallback (no Gemini key active).',
+      })
+    } catch (error) {
+      setSuggestStatus({
+        type: 'error',
+        text: error?.message || 'Could not generate suggestions.',
+      })
+    } finally {
+      setSuggestingNote(false)
+    }
+  }
+
   async function handleSaveNote(event) {
     event.preventDefault()
-    if (!newTitle.trim() || !newSummary.trim()) return
+    if (savingNote || suggestingNote || !newTitle.trim() || !newSummary.trim()) {
+      return
+    }
 
     setSavingNote(true)
     setModalError('')
@@ -672,7 +651,13 @@ export default function App() {
       text: prompt,
       sources: [],
     }
-    setMessages((prev) => [...prev, optimisticUser])
+    const optimisticAssistant = {
+      id: `tmp-assistant-${Date.now()}`,
+      role: 'assistant',
+      text: '',
+      sources: [],
+    }
+    setMessages((prev) => [...prev, optimisticUser, optimisticAssistant])
     setChatInput('')
     setChatLoading(true)
 
@@ -684,38 +669,58 @@ export default function App() {
     }
 
     try {
-      const res = await authFetch('/api/chat', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
+      await streamChat({
+        payload: {
           message: prompt,
           session_id: activeSessionId,
           scope,
           document_id: documentId,
-        }),
+        },
+        onMeta: (meta) => {
+          setMessages((prev) =>
+            prev.map((message) =>
+              message.id === optimisticAssistant.id
+                ? {
+                    ...message,
+                    mode: meta.mode,
+                    retrieval_mode: meta.retrieval_mode,
+                  }
+                : message
+            )
+          )
+        },
+        onToken: (token) => {
+          setMessages((prev) =>
+            prev.map((message) =>
+              message.id === optimisticAssistant.id
+                ? { ...message, text: message.text + token }
+                : message
+            )
+          )
+        },
+        onDone: (data) => {
+          setActiveSessionId(data.session_id)
+          setMessages((prev) => [
+            ...prev.filter(
+              (message) =>
+                message.id !== optimisticUser.id &&
+                message.id !== optimisticAssistant.id
+            ),
+            data.user_message,
+            data.assistant_message,
+          ])
+          refreshAssistantMeta()
+        },
       })
-
-      if (!res.ok) {
-        throw new Error(await parseError(res, 'Chat request failed.'))
-      }
-
-      const data = await res.json()
-      setActiveSessionId(data.session_id)
-      setMessages((prev) => [
-        ...prev.filter((m) => m.id !== optimisticUser.id),
-        data.user_message,
-        data.assistant_message,
-      ])
-      refreshAssistantMeta()
     } catch (error) {
       setMessages((prev) => [
-        ...prev,
+        ...prev.filter((message) => message.id !== optimisticAssistant.id),
         {
           id: `err-${Date.now()}`,
           role: 'assistant',
           text:
             error?.message ||
-            'Could not reach /api/chat. Verify the FastAPI server is running.',
+            'Could not reach the chat stream. Verify the FastAPI server is running.',
           sources: [],
           isError: true,
         },
@@ -839,9 +844,9 @@ export default function App() {
           <h4 className="font-semibold text-slate-100 text-sm mb-1.5">
             {note.title}
           </h4>
-          <p className="text-xs text-slate-400 leading-relaxed whitespace-pre-line">
-            {note.summary}
-          </p>
+          <div className="line-clamp-4 overflow-hidden">
+            <MarkdownText text={note.summary} compact />
+          </div>
         </div>
 
         <div className="flex items-center justify-between gap-2 mt-4 pt-3 border-t border-slate-800/80">
@@ -1113,13 +1118,13 @@ export default function App() {
                     <Loader2 className="w-4 h-4 animate-spin text-indigo-400" />
                     <span>Loading notes from FastAPI...</span>
                   </div>
-                ) : filteredNotes.length === 0 ? (
+                ) : visibleNotes.length === 0 ? (
                   <div className="rounded-2xl border border-slate-800 bg-slate-900/40 p-10 text-center text-sm text-slate-400">
                     No notes match your search yet.
                   </div>
                 ) : (
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                    {filteredNotes.slice(0, 4).map(renderNoteCard)}
+                    {visibleNotes.slice(0, 4).map(renderNoteCard)}
                   </div>
                 )}
               </div>
@@ -1197,20 +1202,53 @@ export default function App() {
               </div>
             )}
 
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex flex-wrap gap-1.5">
+                {availableTags.slice(0, 12).map((tag) => {
+                  const active = activeTag === tag
+                  return (
+                    <button
+                      key={tag}
+                      type="button"
+                      onClick={() => setSelectedTag(tag)}
+                      className={`rounded-full border px-2.5 py-1 text-xs cursor-pointer transition ${
+                        active
+                          ? 'border-indigo-500/60 bg-indigo-500/20 text-indigo-100'
+                          : 'border-slate-800 bg-slate-900/70 text-slate-400 hover:text-white'
+                      }`}
+                    >
+                      {tag === 'All' ? 'All Tags' : `#${tag}`}
+                    </button>
+                  )
+                })}
+              </div>
+
+              <select
+                value={sortBy}
+                onChange={(e) => setSortBy(e.target.value)}
+                aria-label="Sort notes"
+                className="rounded-xl border border-slate-800 bg-slate-900 px-3 py-1.5 text-xs text-slate-200 focus:border-indigo-500/60 focus:outline-none"
+              >
+                <option value="newest">Newest</option>
+                <option value="updated">Recently Updated</option>
+                <option value="az">Title A–Z</option>
+              </select>
+            </div>
+
             <section className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
               {loadingNotes ? (
                 <div className="col-span-full rounded-2xl border border-slate-800 bg-slate-900/40 p-10 flex items-center justify-center gap-2 text-sm text-slate-400">
                   <Loader2 className="w-4 h-4 animate-spin text-indigo-400" />
                   <span>Loading notes...</span>
                 </div>
-              ) : filteredNotes.length === 0 ? (
+              ) : visibleNotes.length === 0 ? (
                 <div className="col-span-full rounded-2xl border border-slate-800 bg-slate-900/40 p-10 text-center">
                   <p className="text-sm text-slate-400">
                     No matching notes found. Try clearing your search/filter or adding a new note.
                   </p>
                 </div>
               ) : (
-                filteredNotes.map(renderNoteCard)
+                visibleNotes.map(renderNoteCard)
               )}
             </section>
           </div>
@@ -1378,7 +1416,7 @@ export default function App() {
                         }`}
                       >
                         {msg.role === 'assistant' && !msg.isError ? (
-                          <FormattedMessage text={msg.text} />
+                          <MarkdownText text={msg.text} />
                         ) : (
                           <p>{msg.text}</p>
                         )}
@@ -1597,6 +1635,7 @@ export default function App() {
               <button
                 type="button"
                 aria-label="Close modal"
+                disabled={suggestingNote}
                 onClick={closeModal}
                 className="text-slate-400 hover:text-white p-1 cursor-pointer"
               >
@@ -1618,6 +1657,7 @@ export default function App() {
                 <input
                   type="text"
                   required
+                  disabled={suggestingNote}
                   value={newTitle}
                   onChange={(e) => setNewTitle(e.target.value)}
                   placeholder="e.g., API Security Notes"
@@ -1630,6 +1670,7 @@ export default function App() {
                   Category
                 </label>
                 <select
+                  disabled={suggestingNote}
                   value={newCategory}
                   onChange={(e) => setNewCategory(e.target.value)}
                   className="w-full rounded-xl border border-slate-800 bg-slate-900 px-3 py-2 text-sm text-slate-100 focus:border-indigo-500/60 focus:outline-hidden"
@@ -1646,6 +1687,7 @@ export default function App() {
                 </label>
                 <input
                   type="text"
+                  disabled={suggestingNote}
                   value={newTags}
                   onChange={(e) => setNewTags(e.target.value)}
                   placeholder="e.g., Python, Auth, JWT"
@@ -1657,19 +1699,81 @@ export default function App() {
                 <label className="block text-xs font-medium text-slate-300 mb-1.5">
                   Summary / Content
                 </label>
-                <textarea
-                  required
-                  rows="4"
-                  value={newSummary}
-                  onChange={(e) => setNewSummary(e.target.value)}
-                  placeholder="Write the key points you want to remember..."
-                  className="w-full rounded-xl border border-slate-800 bg-slate-900 px-3 py-2 text-sm text-slate-100 focus:border-indigo-500/60 focus:outline-hidden"
-                />
+                <div className="flex items-center justify-between gap-2">
+                  <div className="inline-flex rounded-lg border border-slate-800 bg-slate-950 p-0.5 text-xs">
+                    <button
+                      type="button"
+                      onClick={() => setNoteViewMode('write')}
+                      className={`rounded-md px-2.5 py-1 cursor-pointer ${
+                        noteViewMode === 'write'
+                          ? 'bg-indigo-600 text-white'
+                          : 'text-slate-400 hover:text-white'
+                      }`}
+                    >
+                      Write
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setNoteViewMode('preview')}
+                      className={`rounded-md px-2.5 py-1 cursor-pointer ${
+                        noteViewMode === 'preview'
+                          ? 'bg-indigo-600 text-white'
+                          : 'text-slate-400 hover:text-white'
+                      }`}
+                    >
+                      Preview
+                    </button>
+                  </div>
+
+                  <button
+                    type="button"
+                    disabled={suggestingNote || savingNote}
+                    onClick={handleAutoSuggestNote}
+                    className="rounded-lg border border-indigo-500/40 bg-indigo-500/15 hover:bg-indigo-500/25 px-2.5 py-1 text-xs font-medium text-indigo-200 disabled:opacity-60 cursor-pointer"
+                  >
+                    {suggestingNote ? 'Polishing...' : 'Auto-Tag & Polish'}
+                  </button>
+                </div>
+
+                {suggestStatus && (
+                  <p
+                    className={`mt-2 text-xs ${
+                      suggestStatus.type === 'error'
+                        ? 'text-rose-300'
+                        : 'text-emerald-300'
+                    }`}
+                  >
+                    {suggestStatus.text}
+                  </p>
+                )}
+
+                {noteViewMode === 'preview' ? (
+                  <div className="mt-2 min-h-[140px] rounded-xl border border-slate-800 bg-slate-950/70 p-3">
+                    {newSummary.trim() ? (
+                      <MarkdownText text={newSummary} />
+                    ) : (
+                      <p className="text-xs text-slate-500">
+                        Nothing to preview yet.
+                      </p>
+                    )}
+                  </div>
+                ) : (
+                  <textarea
+                    required
+                    rows="4"
+                    disabled={suggestingNote || savingNote}
+                    value={newSummary}
+                    onChange={(e) => setNewSummary(e.target.value)}
+                    placeholder="Write the key points you want to remember..."
+                    className="mt-2 w-full rounded-xl border border-slate-800 bg-slate-900 px-3 py-2 text-sm text-slate-100 focus:border-indigo-500/60 focus:outline-hidden"
+                  />
+                )}
               </div>
 
               <div className="flex justify-end gap-2 pt-2">
                 <button
                   type="button"
+                  disabled={suggestingNote}
                   onClick={closeModal}
                   className="rounded-xl border border-slate-700 px-3.5 py-2 text-sm text-slate-300 hover:bg-slate-800 cursor-pointer"
                 >
@@ -1677,7 +1781,7 @@ export default function App() {
                 </button>
                 <button
                   type="submit"
-                  disabled={savingNote}
+                  disabled={savingNote || suggestingNote}
                   className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 px-4 py-2 text-sm font-medium text-white disabled:opacity-60 cursor-pointer"
                 >
                   {savingNote && <Loader2 className="w-4 h-4 animate-spin" />}

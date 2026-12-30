@@ -1,13 +1,15 @@
 from contextlib import asynccontextmanager, closing
 from datetime import datetime
 import json
+import os
 from pathlib import Path
 import sqlite3
 from typing import Literal, Optional
 
 from fastapi import Depends, FastAPI, File, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import Response
+from fastapi.responses import Response, StreamingResponse
+from dotenv import load_dotenv
 from pydantic import BaseModel, Field
 
 from .ai_service import (
@@ -16,6 +18,7 @@ from .ai_service import (
     deduplicate_sources,
     embed_texts,
     extract_text_from_bytes,
+    fallback_note_suggestions,
     find_related_notes,
     format_note_for_embedding,
     generate_chat_reply,
@@ -24,8 +27,11 @@ from .ai_service import (
     get_gemini_model,
     is_gemini_configured,
     retrieve_context,
+    stream_chat_reply,
+    suggest_note_metadata,
 )
 from .database import (
+    ENV_PATH,
     get_connection,
     init_db,
     row_to_document,
@@ -42,6 +48,9 @@ from .auth import (
     row_to_user,
     verify_password,
 )
+
+
+load_dotenv(ENV_PATH)
 
 
 def now_str() -> str:
@@ -84,12 +93,23 @@ async def lifespan(_app: FastAPI):
 
 app = FastAPI(title="BrainSpace AI Backend", lifespan=lifespan)
 
+DEFAULT_CORS_ORIGINS = [
+    "http://localhost:5173",
+    "http://127.0.0.1:5173",
+]
+
+
+def get_cors_origins() -> list[str]:
+    raw = os.getenv("CORS_ORIGINS", "").strip()
+    if not raw:
+        return DEFAULT_CORS_ORIGINS
+    origins = [item.strip().rstrip("/") for item in raw.split(",") if item.strip()]
+    return origins or DEFAULT_CORS_ORIGINS
+
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "http://localhost:5173",
-        "http://127.0.0.1:5173",
-    ],
+    allow_origins=get_cors_origins(),
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -110,6 +130,12 @@ class NoteUpdate(BaseModel):
     tags: list[str] = Field(default_factory=list)
     summary: str = Field(..., min_length=1)
     saved: Optional[bool] = None
+
+
+class NoteSuggestRequest(BaseModel):
+    title: str = Field(default="", max_length=200)
+    category: str = Field(default="AI Concepts", max_length=80)
+    summary: str = Field(..., min_length=1, max_length=12000)
 
 
 class SessionCreate(BaseModel):
@@ -505,6 +531,24 @@ def get_related_notes(
 
     related, mode = find_related_notes(target, all_notes, top_k=limit)
     return {"note_id": note_id, "mode": mode, "related": related}
+
+
+@app.post("/api/notes/suggest")
+def suggest_note_tags_and_polish(
+    payload: NoteSuggestRequest,
+    _current_user: dict = Depends(get_current_user),
+):
+    raw_summary = payload.summary.strip()
+    if not raw_summary:
+        raise HTTPException(
+            status_code=400,
+            detail="Write some note content before running Auto-Tag & Polish.",
+        )
+    if not is_gemini_configured():
+        return fallback_note_suggestions(
+            payload.title, payload.category, raw_summary
+        )
+    return suggest_note_metadata(payload.title, payload.category, raw_summary)
 
 
 # ---------- Documents, Chunks, Summaries & Export ----------
@@ -1205,11 +1249,11 @@ def delete_chat_session(
     return {"deleted": True, "id": session_id}
 
 
-@app.post("/api/chat")
-def chat_with_notes(
-    payload: ChatRequest,
-    current_user: dict = Depends(get_current_user),
-):
+def _sse_event(event: str, data: dict) -> str:
+    return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+
+
+def _prepare_chat_turn(payload: ChatRequest, uid: int) -> dict:
     prompt = payload.message.strip()
     if not prompt:
         raise HTTPException(status_code=400, detail="Message cannot be empty.")
@@ -1222,8 +1266,26 @@ def chat_with_notes(
 
     stamp = now_str()
     auto_title = prompt[:52] + ("..." if len(prompt) > 52 else "")
-
     with closing(get_connection()) as conn:
+        if payload.session_id is not None:
+            session_row = conn.execute(
+                "SELECT * FROM chat_sessions WHERE id = ? AND user_id = ?",
+                (payload.session_id, uid),
+            ).fetchone()
+            if session_row is None:
+                raise HTTPException(status_code=404, detail="Chat session not found")
+            session_id: Optional[int] = session_row["id"]
+            session_title = session_row["title"]
+            history_rows = conn.execute(
+                "SELECT * FROM chat_messages WHERE session_id = ? ORDER BY id ASC",
+                (session_id,),
+            ).fetchall()
+            history = [row_to_message(row) for row in history_rows]
+        else:
+            session_id = None
+            session_title = auto_title
+            history = []
+
         scope_label = {
             "all": "All saved notes and uploaded documents",
             "notes": "Saved notes only",
@@ -1233,42 +1295,14 @@ def chat_with_notes(
         if payload.scope == "document" and payload.document_id is not None:
             doc_row = conn.execute(
                 "SELECT filename FROM documents WHERE id = ? AND user_id = ?",
-                (payload.document_id, current_user["id"]),
+                (payload.document_id, uid),
             ).fetchone()
             if doc_row is None:
                 raise HTTPException(status_code=404, detail="Selected document not found")
             scope_label = f'Document "{doc_row["filename"]}"'
 
-        if payload.session_id is not None:
-            session_row = conn.execute(
-                "SELECT * FROM chat_sessions WHERE id = ? AND user_id = ?",
-                (payload.session_id, current_user["id"]),
-            ).fetchone()
-            if session_row is None:
-                raise HTTPException(status_code=404, detail="Chat session not found")
-            session_id = session_row["id"]
-            session_title = session_row["title"]
-            history_rows = conn.execute(
-                "SELECT * FROM chat_messages WHERE session_id = ? ORDER BY id ASC",
-                (session_id,),
-            ).fetchall()
-            history = [row_to_message(r) for r in history_rows]
-        else:
-            cursor = conn.execute(
-                """
-                INSERT INTO chat_sessions (title, created_at, updated_at, user_id)
-                VALUES (?, ?, ?, ?)
-                """,
-                (auto_title, stamp, stamp, current_user["id"]),
-            )
-            conn.commit()
-            session_id = cursor.lastrowid
-            session_title = auto_title
-            history = []
-
         raw_notes = conn.execute(
-            "SELECT * FROM notes WHERE user_id = ? ORDER BY id DESC",
-            (current_user["id"],),
+            "SELECT * FROM notes WHERE user_id = ? ORDER BY id DESC", (uid,)
         ).fetchall()
         note_rows = [
             {
@@ -1290,7 +1324,7 @@ def chat_with_notes(
             WHERE d.user_id = ?
             ORDER BY c.document_id DESC, c.chunk_index ASC
             """,
-            (current_user["id"],),
+            (uid,),
         ).fetchall()
         chunk_rows = [dict(r) for r in raw_chunks]
 
@@ -1302,55 +1336,78 @@ def chat_with_notes(
         document_id=payload.document_id,
     )
 
-    if not is_gemini_configured():
-        mode = "keyword-fallback"
-        top_items = context_items[:3] if had_direct_match else []
-        if not top_items:
-            reply_text = (
-                f'No matching notes or documents found for "{prompt}" in scope: {scope_label}.'
-            )
-            sources = []
-        else:
-            snippets = [f'**{item["title"]}**\n{item["snippet"]}' for item in top_items]
-            reply_text = (
-                f"Found {len(top_items)} match(es) *(keyword fallback mode)*:\n\n"
-                + "\n\n".join(snippets)
-            )
-            sources = deduplicate_sources(top_items)
-    else:
-        mode = "gemini"
-        reply_text = generate_chat_reply(
-            prompt=prompt,
-            context_items=context_items,
-            history=history,
-            scope_label=scope_label,
+    return {
+        "prompt": prompt,
+        "stamp": stamp,
+        "auto_title": auto_title,
+        "session_id": session_id,
+        "session_title": session_title,
+        "history": history,
+        "scope_label": scope_label,
+        "context_items": context_items,
+        "retrieval_mode": retrieval_mode,
+        "had_direct_match": had_direct_match,
+    }
+
+
+def _build_fallback_reply(prep: dict) -> tuple[str, list[dict]]:
+    top_items = prep["context_items"][:3] if prep["had_direct_match"] else []
+    if not top_items:
+        return (
+            f'No matching notes or documents found for "{prep["prompt"]}" '
+            f'in scope: {prep["scope_label"]}.',
+            [],
         )
-        if had_direct_match:
-            sources = deduplicate_sources(context_items)
-        else:
-            reply_lower = reply_text.lower()
-            cited = [
-                item for item in context_items if item["title"].lower() in reply_lower
-            ]
-            sources = deduplicate_sources(cited)
+    snippets = [f'**{item["title"]}**\n{item["snippet"]}' for item in top_items]
+    reply_text = (
+        f"Found {len(top_items)} match(es) *(keyword fallback mode)*:\n\n"
+        + "\n\n".join(snippets)
+    )
+    return reply_text, deduplicate_sources(top_items)
+
+
+def _resolve_gemini_sources(prep: dict, reply_text: str) -> list[dict]:
+    if prep["had_direct_match"]:
+        return deduplicate_sources(prep["context_items"])
+    reply_lower = reply_text.lower()
+    cited = [
+        item for item in prep["context_items"] if item["title"].lower() in reply_lower
+    ]
+    return deduplicate_sources(cited)
+
+
+def _save_chat_turn(
+    uid: int,
+    prep: dict,
+    reply_text: str,
+    sources: list[dict],
+    mode: str,
+) -> dict:
+    session_id = prep["session_id"]
+    session_title = prep["session_title"]
+    stamp = prep["stamp"]
 
     with closing(get_connection()) as conn:
-        if session_title == "New Chat":
-            session_title = auto_title
-            conn.execute(
+        if session_id is None:
+            cursor = conn.execute(
                 """
-                UPDATE chat_sessions SET title = ?, updated_at = ?
-                WHERE id = ? AND user_id = ?
+                INSERT INTO chat_sessions (title, created_at, updated_at, user_id)
+                VALUES (?, ?, ?, ?)
                 """,
-                (session_title, stamp, session_id, current_user["id"]),
+                (prep["auto_title"], stamp, stamp, uid),
+            )
+            session_id = cursor.lastrowid
+            session_title = prep["auto_title"]
+        elif session_title == "New Chat":
+            session_title = prep["auto_title"]
+            conn.execute(
+                "UPDATE chat_sessions SET title = ?, updated_at = ? WHERE id = ? AND user_id = ?",
+                (session_title, stamp, session_id, uid),
             )
         else:
             conn.execute(
-                """
-                UPDATE chat_sessions SET updated_at = ?
-                WHERE id = ? AND user_id = ?
-                """,
-                (stamp, session_id, current_user["id"]),
+                "UPDATE chat_sessions SET updated_at = ? WHERE id = ? AND user_id = ?",
+                (stamp, session_id, uid),
             )
 
         user_cur = conn.execute(
@@ -1358,14 +1415,21 @@ def chat_with_notes(
             INSERT INTO chat_messages (session_id, role, content, sources, mode, retrieval_mode, created_at)
             VALUES (?, 'user', ?, '[]', ?, ?, ?)
             """,
-            (session_id, prompt, mode, retrieval_mode, stamp),
+            (session_id, prep["prompt"], mode, prep["retrieval_mode"], stamp),
         )
         asst_cur = conn.execute(
             """
             INSERT INTO chat_messages (session_id, role, content, sources, mode, retrieval_mode, created_at)
             VALUES (?, 'assistant', ?, ?, ?, ?, ?)
             """,
-            (session_id, reply_text, json.dumps(sources), mode, retrieval_mode, stamp),
+            (
+                session_id,
+                reply_text,
+                json.dumps(sources),
+                mode,
+                prep["retrieval_mode"],
+                stamp,
+            ),
         )
         conn.commit()
         user_row = conn.execute(
@@ -1381,10 +1445,90 @@ def chat_with_notes(
         "reply": reply_text,
         "sources": sources,
         "mode": mode,
-        "retrieval_mode": retrieval_mode,
+        "retrieval_mode": prep["retrieval_mode"],
         "user_message": row_to_message(user_row),
         "assistant_message": row_to_message(asst_row),
     }
+
+
+@app.post("/api/chat")
+def chat_with_notes(
+    payload: ChatRequest,
+    current_user: dict = Depends(get_current_user),
+):
+    uid = current_user["id"]
+    prep = _prepare_chat_turn(payload, uid)
+    if not is_gemini_configured():
+        mode = "keyword-fallback"
+        reply_text, sources = _build_fallback_reply(prep)
+    else:
+        mode = "gemini"
+        reply_text = generate_chat_reply(
+            prompt=prep["prompt"],
+            context_items=prep["context_items"],
+            history=prep["history"],
+            scope_label=prep["scope_label"],
+        )
+        sources = _resolve_gemini_sources(prep, reply_text)
+
+    return _save_chat_turn(uid, prep, reply_text, sources, mode)
+
+
+@app.post("/api/chat/stream")
+def chat_with_notes_stream(
+    payload: ChatRequest,
+    current_user: dict = Depends(get_current_user),
+):
+    uid = current_user["id"]
+    prep = _prepare_chat_turn(payload, uid)
+    ai_ready = is_gemini_configured()
+    mode = "gemini" if ai_ready else "keyword-fallback"
+
+    def event_generator():
+        yield _sse_event(
+            "meta",
+            {"mode": mode, "retrieval_mode": prep["retrieval_mode"]},
+        )
+
+        if not ai_ready:
+            reply_text, sources = _build_fallback_reply(prep)
+            yield _sse_event("token", {"text": reply_text})
+            saved = _save_chat_turn(uid, prep, reply_text, sources, mode)
+            yield _sse_event("done", saved)
+            return
+
+        parts: list[str] = []
+        try:
+            for delta in stream_chat_reply(
+                prompt=prep["prompt"],
+                context_items=prep["context_items"],
+                history=prep["history"],
+                scope_label=prep["scope_label"],
+            ):
+                parts.append(delta)
+                yield _sse_event("token", {"text": delta})
+        except Exception as exc:
+            yield _sse_event("error", {"detail": f"Gemini API error: {exc}"})
+            return
+
+        reply_text = "".join(parts).strip()
+        if not reply_text:
+            yield _sse_event("error", {"detail": "Model returned an empty response."})
+            return
+
+        sources = _resolve_gemini_sources(prep, reply_text)
+        saved = _save_chat_turn(uid, prep, reply_text, sources, mode)
+        yield _sse_event("done", saved)
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 if __name__ == "__main__":

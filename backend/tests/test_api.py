@@ -1,4 +1,5 @@
 from contextlib import closing
+import json
 import sqlite3
 
 from fastapi.testclient import TestClient
@@ -473,6 +474,34 @@ def test_related_notes_keyword_fallback(client):
     assert data["related"][0]["id"] == second["id"]
 
 
+def test_notes_suggest_fallback_and_auth(client):
+    unauthorized = client.post(
+        "/api/notes/suggest",
+        json={"summary": "FastAPI testing"},
+        headers={"Authorization": ""},
+    )
+    assert unauthorized.status_code == 401
+
+    response = client.post(
+        "/api/notes/suggest",
+        json={
+            "title": "",
+            "category": "Backend",
+            "summary": (
+                "FastAPI routing and FastAPI validation with Pydantic schemas."
+                "\n\n\nClean APIs."
+            ),
+        },
+    )
+
+    assert response.status_code == 200
+    data = response.json()
+    assert data["mode"] == "keyword-fallback"
+    assert any(tag.lower() == "fastapi" for tag in data["tags"])
+    assert "\n\n\n" not in data["summary"]
+    assert data["suggested_title"]
+
+
 def test_document_upload_chunks_summary_and_limits(client):
     bad_extension = client.post(
         "/api/upload",
@@ -595,6 +624,63 @@ def test_chat_session_persistence_and_no_orphan_on_error(client):
     delete_response = client.delete(f"/api/chat/sessions/{session_id}")
     assert delete_response.status_code == 200
     assert client.get("/api/chat/sessions").json() == []
+
+
+def test_chat_stream_sse_fallback_and_persistence(client, monkeypatch):
+    create_sample_note(
+        client,
+        title="SQLite Streaming Note",
+        category="Backend",
+        tags=["SQLite", "SSE"],
+        summary="BrainSpace AI streams replies over Server-Sent Events.",
+    )
+
+    bad = client.post(
+        "/api/chat/stream",
+        json={"message": "Missing doc", "scope": "document", "document_id": 9999},
+    )
+    assert bad.status_code == 404
+    assert client.get("/api/chat/sessions").json() == []
+
+    response = client.post(
+        "/api/chat/stream",
+        json={"message": "How does streaming work?", "scope": "all"},
+    )
+
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("text/event-stream")
+    assert "event: meta" in response.text
+    assert "event: token" in response.text
+    assert "event: done" in response.text
+    sessions = client.get("/api/chat/sessions").json()
+    assert len(sessions) == 1
+    messages = client.get(
+        f"/api/chat/sessions/{sessions[0]['id']}/messages"
+    ).json()
+    assert len(messages) == 2
+
+    monkeypatch.setattr(app_main, "is_gemini_configured", lambda: True)
+    monkeypatch.setattr(
+        app_main,
+        "stream_chat_reply",
+        lambda **_kwargs: iter(("Hello ", "from Gemini.")),
+    )
+    gemini_response = client.post(
+        "/api/chat/stream",
+        json={"message": "Say hello", "scope": "all"},
+    )
+
+    assert gemini_response.status_code == 200
+    assert 'data: {"text": "Hello "}' in gemini_response.text
+    assert 'data: {"text": "from Gemini."}' in gemini_response.text
+    done_event = next(
+        block
+        for block in gemini_response.text.split("\n\n")
+        if block.startswith("event: done")
+    )
+    saved = json.loads(done_event.split("data: ", 1)[1])
+    assert saved["mode"] == "gemini"
+    assert saved["reply"] == "Hello from Gemini."
 
 
 def test_study_mode_fallback_behavior(client):

@@ -26,19 +26,23 @@ export default function DocumentUploader({ onNoteCreated, onAskDocument }) {
 
   const fileInputRef = useRef(null)
 
-  const loadDocuments = async () => {
-    try {
-      const res = await authFetch('/api/documents')
-      if (!res.ok) throw new Error('Failed to load uploaded documents.')
-      const data = await res.json()
-      setDocuments(Array.isArray(data) ? data : [])
-    } catch (err) {
-      setStatus({ type: 'error', text: err.message })
-    }
-  }
-
   useEffect(() => {
-    loadDocuments()
+    let active = true
+    authFetch('/api/documents')
+      .then(async (res) => {
+        if (!res.ok) throw new Error('Failed to load uploaded documents.')
+        return res.json()
+      })
+      .then((data) => {
+        if (active) setDocuments(Array.isArray(data) ? data : [])
+      })
+      .catch((err) => {
+        if (active) setStatus({ type: 'error', text: err.message })
+      })
+
+    return () => {
+      active = false
+    }
   }, [])
 
   const handleUpload = async (file) => {

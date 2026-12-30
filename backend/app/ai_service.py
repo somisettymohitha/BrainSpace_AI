@@ -4,7 +4,7 @@ import math
 import os
 from pathlib import Path
 import re
-from typing import Optional
+from typing import Iterator, Optional
 
 from dotenv import load_dotenv
 from fastapi import HTTPException
@@ -360,12 +360,12 @@ def deduplicate_sources(items: list[dict]) -> list[dict]:
     return output
 
 
-def generate_chat_reply(
+def _build_chat_contents(
     prompt: str,
     context_items: list[dict],
     history: list[dict],
     scope_label: str,
-) -> str:
+) -> tuple[str, list[types.Content]]:
     context_block = (
         "\n\n---\n\n".join(item["context"] for item in context_items)
         if context_items
@@ -382,7 +382,6 @@ def generate_chat_reply(
         "saved workspace versus general knowledge."
     )
 
-    # Keep the last 6 non-empty messages (3 exchanges), starting with a user turn
     recent: list[tuple[str, str]] = []
     for msg in history[-6:]:
         text = str(msg.get("text") if "text" in msg else msg.get("content") or "").strip()
@@ -410,7 +409,18 @@ def generate_chat_reply(
             parts=[types.Part.from_text(text=user_content)],
         )
     )
+    return system_instruction, contents
 
+
+def generate_chat_reply(
+    prompt: str,
+    context_items: list[dict],
+    history: list[dict],
+    scope_label: str,
+) -> str:
+    system_instruction, contents = _build_chat_contents(
+        prompt, context_items, history, scope_label
+    )
     try:
         client = get_client()
         response = client.models.generate_content(
@@ -430,6 +440,31 @@ def generate_chat_reply(
             status_code=502,
             detail=f"Gemini API error: {exc}",
         ) from exc
+
+
+def stream_chat_reply(
+    prompt: str,
+    context_items: list[dict],
+    history: list[dict],
+    scope_label: str,
+) -> Iterator[str]:
+    """Yield incremental Markdown text deltas from Gemini."""
+    system_instruction, contents = _build_chat_contents(
+        prompt, context_items, history, scope_label
+    )
+    client = get_client()
+    stream = client.models.generate_content_stream(
+        model=get_gemini_model(),
+        contents=contents,
+        config=types.GenerateContentConfig(
+            system_instruction=system_instruction,
+            temperature=0.4,
+        ),
+    )
+    for chunk in stream:
+        text = getattr(chunk, "text", None)
+        if text:
+            yield text
 
 
 def find_related_notes(
@@ -635,3 +670,111 @@ def generate_study_materials(
         )
 
     return {"mode": mode, "scope_label": scope_label, "items": validated[:count]}
+
+
+def fallback_note_suggestions(
+    title: str,
+    category: str,
+    raw_content: str,
+) -> dict:
+    cleaned_summary = re.sub(r"[ \t]+", " ", raw_content).strip()
+    cleaned_summary = re.sub(r"\n{3,}", "\n\n", cleaned_summary)
+    tokens = re.findall(r"[a-zA-Z0-9][a-zA-Z0-9+#.-]*", f"{title} {raw_content}")
+
+    counts: dict[str, tuple[str, int]] = {}
+    for token in tokens:
+        key = token.lower().strip(".-")
+        if len(key) < 3 or key in STOP_WORDS or key.isdigit():
+            continue
+        display = token.strip(".-")
+        if key in counts:
+            counts[key] = (counts[key][0], counts[key][1] + 1)
+        else:
+            counts[key] = (display, 1)
+
+    ranked = sorted(counts.values(), key=lambda pair: (-pair[1], pair[0].lower()))
+    tags = [word.title() if word.islower() else word for word, _ in ranked[:5]]
+    if not tags:
+        tags = [category.strip() or "Note"]
+
+    suggested_title = title.strip()
+    if not suggested_title:
+        lines = cleaned_summary.splitlines()
+        first_line = lines[0].strip(" #*-") if lines else ""
+        suggested_title = first_line[:60].strip()
+
+    return {
+        "suggested_title": suggested_title,
+        "tags": tags,
+        "summary": cleaned_summary,
+        "mode": "keyword-fallback",
+    }
+
+
+def suggest_note_metadata(
+    title: str,
+    category: str,
+    raw_content: str,
+) -> dict:
+    user_content = (
+        f"Existing title: {title.strip() or '(empty)'}\n"
+        f"Category: {category.strip() or 'AI Concepts'}\n\n"
+        f"Raw note text:\n{raw_content.strip()}\n\n"
+        "Return valid JSON strictly matching this shape:\n"
+        '{"suggested_title": "Concise title (keep existing if already good)", '
+        '"tags": ["Up to 5 short tags"], '
+        '"summary": "Cleaned, concise, well-structured Markdown note preserving all factual details"}'
+    )
+
+    try:
+        client = get_client()
+        response = client.models.generate_content(
+            model=get_gemini_model(),
+            contents=user_content,
+            config=types.GenerateContentConfig(
+                system_instruction=(
+                    "You are BrainSpace AI Note Editor. Tighten rough study notes into clean Markdown "
+                    "(short bullets, bold key terms, code formatting where helpful) and pick concise tags. "
+                    "Do not invent facts not present in the note. Output JSON only."
+                ),
+                temperature=0.3,
+                response_mime_type="application/json",
+            ),
+        )
+        raw = (response.text or "").strip()
+        if not raw:
+            raise ValueError("Model returned an empty response.")
+
+        fence_match = re.search(r"```(?:json)?\s*([\s\S]*?)```", raw)
+        cleaned = fence_match.group(1).strip() if fence_match else raw
+        parsed = json.loads(cleaned)
+        if not isinstance(parsed, dict):
+            raise ValueError("Unexpected JSON shape.")
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(
+            status_code=502,
+            detail=f"Failed to generate note suggestions from Gemini: {exc}",
+        ) from exc
+
+    raw_tags = parsed.get("tags") if isinstance(parsed.get("tags"), list) else []
+    seen: set[str] = set()
+    tags: list[str] = []
+    for tag in raw_tags:
+        value = str(tag).strip().lstrip("#")
+        if value and value.lower() not in seen:
+            seen.add(value.lower())
+            tags.append(value[:32])
+        if len(tags) >= 5:
+            break
+
+    suggested_title = str(parsed.get("suggested_title") or title).strip()[:200]
+    polished_summary = str(parsed.get("summary") or raw_content).strip()
+
+    return {
+        "suggested_title": suggested_title or title.strip(),
+        "tags": tags or [category.strip() or "Note"],
+        "summary": polished_summary or raw_content.strip(),
+        "mode": "gemini",
+    }
