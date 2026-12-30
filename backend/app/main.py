@@ -1,12 +1,14 @@
 from contextlib import asynccontextmanager, closing
 from datetime import datetime
 import json
+import math
 import os
 from pathlib import Path
+import re
 import sqlite3
 from typing import Literal, Optional
 
-from fastapi import Depends, FastAPI, File, HTTPException, Query, UploadFile
+from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response, StreamingResponse
 from dotenv import load_dotenv
@@ -41,11 +43,14 @@ from .database import (
     serialize_embedding,
 )
 from .auth import (
+    check_auth_rate_limit,
+    clear_auth_cookie,
     create_access_token,
     get_current_user,
     hash_password,
     normalize_email,
     row_to_user,
+    set_auth_cookie,
     verify_password,
 )
 
@@ -183,6 +188,15 @@ class LoginRequest(BaseModel):
     password: str = Field(..., min_length=1, max_length=128)
 
 
+class ChangePasswordRequest(BaseModel):
+    current_password: str = Field(..., min_length=1, max_length=128)
+    new_password: str = Field(..., min_length=8, max_length=128)
+
+
+class DeleteAccountRequest(BaseModel):
+    password: str = Field(..., min_length=1, max_length=128)
+
+
 @app.get("/")
 def root():
     return {
@@ -205,7 +219,8 @@ def health_check():
 
 
 @app.post("/api/auth/register", status_code=201)
-def register_user(payload: RegisterRequest):
+def register_user(payload: RegisterRequest, request: Request, response: Response):
+    check_auth_rate_limit(request, "register", payload.email)
     name = payload.name.strip()
     if not name:
         raise HTTPException(status_code=400, detail="Name cannot be blank.")
@@ -242,24 +257,33 @@ def register_user(payload: RegisterRequest):
             ) from exc
 
         row = conn.execute(
-            "SELECT id, name, email, created_at FROM users WHERE id = ?",
+            """
+            SELECT id, name, email, created_at, token_version
+            FROM users WHERE id = ?
+            """,
             (user_id,),
         ).fetchone()
 
     user = row_to_user(row)
+    token = create_access_token(user["id"], user["email"], row["token_version"])
+    set_auth_cookie(response, token)
     return {
-        "access_token": create_access_token(user["id"], user["email"]),
+        "access_token": token,
         "token_type": "bearer",
         "user": user,
     }
 
 
 @app.post("/api/auth/login")
-def login_user(payload: LoginRequest):
+def login_user(payload: LoginRequest, request: Request, response: Response):
+    check_auth_rate_limit(request, "login", payload.email)
     email = normalize_email(payload.email)
     with closing(get_connection()) as conn:
         row = conn.execute(
-            "SELECT id, name, email, password_hash, created_at FROM users WHERE email = ?",
+            """
+            SELECT id, name, email, password_hash, created_at, token_version
+            FROM users WHERE email = ?
+            """,
             (email,),
         ).fetchone()
 
@@ -270,8 +294,10 @@ def login_user(payload: LoginRequest):
         )
 
     user = row_to_user(row)
+    token = create_access_token(user["id"], user["email"], row["token_version"])
+    set_auth_cookie(response, token)
     return {
-        "access_token": create_access_token(user["id"], user["email"]),
+        "access_token": token,
         "token_type": "bearer",
         "user": user,
     }
@@ -280,6 +306,111 @@ def login_user(payload: LoginRequest):
 @app.get("/api/auth/me")
 def get_me(current_user: dict = Depends(get_current_user)):
     return current_user
+
+
+@app.post("/api/auth/logout")
+def logout_user(response: Response):
+    clear_auth_cookie(response)
+    return {"logged_out": True}
+
+
+@app.post("/api/auth/change-password")
+def change_password(
+    payload: ChangePasswordRequest,
+    request: Request,
+    response: Response,
+    current_user: dict = Depends(get_current_user),
+):
+    check_auth_rate_limit(request, "change-password", current_user["email"])
+    if payload.current_password == payload.new_password:
+        raise HTTPException(
+            status_code=400,
+            detail="New password must be different from your current password.",
+        )
+
+    with closing(get_connection()) as conn:
+        row = conn.execute(
+            """
+            SELECT id, email, password_hash,
+                   COALESCE(token_version, 0) AS token_version
+            FROM users WHERE id = ?
+            """,
+            (current_user["id"],),
+        ).fetchone()
+        if row is None or not verify_password(
+            payload.current_password, row["password_hash"]
+        ):
+            raise HTTPException(status_code=401, detail="Current password is incorrect.")
+
+        new_version = int(row["token_version"]) + 1
+        conn.execute(
+            """
+            UPDATE users
+            SET password_hash = ?, token_version = ?
+            WHERE id = ?
+            """,
+            (
+                hash_password(payload.new_password),
+                new_version,
+                current_user["id"],
+            ),
+        )
+        conn.commit()
+
+    fresh_token = create_access_token(
+        current_user["id"], current_user["email"], new_version
+    )
+    set_auth_cookie(response, fresh_token)
+    return {
+        "updated": True,
+        "access_token": fresh_token,
+        "token_type": "bearer",
+    }
+
+
+@app.delete("/api/auth/account")
+def delete_account(
+    payload: DeleteAccountRequest,
+    request: Request,
+    response: Response,
+    current_user: dict = Depends(get_current_user),
+):
+    check_auth_rate_limit(request, "delete-account", current_user["email"])
+    with closing(get_connection()) as conn:
+        row = conn.execute(
+            "SELECT password_hash FROM users WHERE id = ?",
+            (current_user["id"],),
+        ).fetchone()
+        if row is None or not verify_password(payload.password, row["password_hash"]):
+            raise HTTPException(status_code=401, detail="Password is incorrect.")
+        conn.execute(
+            """
+            DELETE FROM document_chunks
+            WHERE document_id IN (
+                SELECT id FROM documents WHERE user_id = ?
+            )
+            """,
+            (current_user["id"],),
+        )
+        conn.execute(
+            """
+            DELETE FROM chat_messages
+            WHERE session_id IN (
+                SELECT id FROM chat_sessions WHERE user_id = ?
+            )
+            """,
+            (current_user["id"],),
+        )
+        conn.execute("DELETE FROM documents WHERE user_id = ?", (current_user["id"],))
+        conn.execute(
+            "DELETE FROM chat_sessions WHERE user_id = ?", (current_user["id"],)
+        )
+        conn.execute("DELETE FROM notes WHERE user_id = ?", (current_user["id"],))
+        conn.execute("DELETE FROM users WHERE id = ?", (current_user["id"],))
+        conn.commit()
+
+    clear_auth_cookie(response)
+    return {"deleted": True}
 
 
 @app.get("/api/stats")
@@ -500,6 +631,192 @@ def delete_note(note_id: int, current_user: dict = Depends(get_current_user)):
         raise HTTPException(status_code=404, detail="Note not found")
 
     return {"deleted": True, "id": note_id}
+
+
+_GRAPH_STOP_WORDS = {
+    "the",
+    "and",
+    "for",
+    "that",
+    "with",
+    "this",
+    "from",
+    "are",
+    "was",
+    "were",
+    "have",
+    "has",
+    "had",
+    "not",
+    "but",
+    "your",
+    "you",
+    "can",
+    "into",
+    "about",
+    "using",
+    "use",
+    "used",
+    "will",
+    "more",
+    "than",
+    "when",
+    "what",
+    "how",
+}
+
+
+def _parse_graph_embedding(raw: Optional[str]) -> Optional[list[float]]:
+    if not raw:
+        return None
+    try:
+        vec = json.loads(raw)
+        if isinstance(vec, list) and vec:
+            return [float(value) for value in vec]
+    except (ValueError, TypeError):
+        return None
+    return None
+
+
+def _cosine_similarity(a: list[float], b: list[float]) -> float:
+    if len(a) != len(b):
+        return 0.0
+    dot = sum(x * y for x, y in zip(a, b))
+    norm_a = math.sqrt(sum(x * x for x in a))
+    norm_b = math.sqrt(sum(y * y for y in b))
+    if norm_a == 0.0 or norm_b == 0.0:
+        return 0.0
+    return max(0.0, min(1.0, dot / (norm_a * norm_b)))
+
+
+def _keywords(text: str) -> set[str]:
+    return {
+        token
+        for token in re.findall(r"[a-z0-9][a-z0-9+#.-]{2,}", text.lower())
+        if token not in _GRAPH_STOP_WORDS and not token.isdigit()
+    }
+
+
+def _safe_load_tags(raw: Optional[str]) -> list[str]:
+    try:
+        tags = json.loads(raw or "[]")
+    except (ValueError, TypeError):
+        return []
+    if not isinstance(tags, list):
+        return []
+    return [tag for tag in tags if isinstance(tag, str)]
+
+
+@app.get("/api/notes/graph")
+def get_knowledge_graph(
+    max_edges_per_node: int = Query(default=3, ge=1, le=6),
+    current_user: dict = Depends(get_current_user),
+):
+    with closing(get_connection()) as conn:
+        rows = conn.execute(
+            """
+            SELECT id, title, category, tags, summary, updated, saved, embedding
+            FROM notes WHERE user_id = ? ORDER BY id DESC
+            """,
+            (current_user["id"],),
+        ).fetchall()
+
+    items = []
+    for row in rows:
+        tags = _safe_load_tags(row["tags"])
+        items.append(
+            {
+                "id": row["id"],
+                "title": row["title"],
+                "category": row["category"],
+                "tags": tags,
+                "summary": row["summary"],
+                "updated": row["updated"],
+                "saved": bool(row["saved"]),
+                "vec": _parse_graph_embedding(row["embedding"]),
+                "tag_set": {tag.lower() for tag in tags},
+                "kw_set": _keywords(
+                    f"{row['title']} {row['category']} {' '.join(tags)} "
+                    f"{row['summary']}"
+                ),
+            }
+        )
+
+    best_by_pair: dict[tuple[int, int], dict] = {}
+    uses_embeddings = False
+
+    for index, item in enumerate(items):
+        candidates = []
+        for other_index, other in enumerate(items):
+            if index == other_index:
+                continue
+            shared_tags = sorted(item["tag_set"] & other["tag_set"])
+            keyword_union = item["kw_set"] | other["kw_set"]
+            keyword_score = (
+                len(item["kw_set"] & other["kw_set"]) / len(keyword_union)
+                if keyword_union
+                else 0.0
+            )
+            tag_union = item["tag_set"] | other["tag_set"]
+            tag_score = len(shared_tags) / len(tag_union) if tag_union else 0.0
+            overlap = min(1.0, 0.55 * tag_score + 0.45 * keyword_score)
+
+            if (
+                item["vec"]
+                and other["vec"]
+                and len(item["vec"]) == len(other["vec"])
+            ):
+                cosine = _cosine_similarity(item["vec"], other["vec"])
+                weight = 0.78 * cosine + 0.22 * overlap
+                mode = "embedding"
+                min_threshold = 0.42
+            else:
+                weight = overlap
+                mode = "keyword"
+                min_threshold = 0.14
+
+            if weight >= min_threshold or shared_tags:
+                final_weight = round(
+                    max(weight, 0.18 if shared_tags else weight), 3
+                )
+                candidates.append(
+                    (final_weight, other["id"], shared_tags, mode)
+                )
+
+        candidates.sort(key=lambda entry: entry[0], reverse=True)
+        for weight, target_id, shared_tags, mode in candidates[:max_edges_per_node]:
+            if mode == "embedding":
+                uses_embeddings = True
+            pair = (min(item["id"], target_id), max(item["id"], target_id))
+            previous = best_by_pair.get(pair)
+            if previous is None or weight > previous["weight"]:
+                best_by_pair[pair] = {
+                    "source": pair[0],
+                    "target": pair[1],
+                    "weight": weight,
+                    "shared_tags": shared_tags,
+                    "mode": mode,
+                }
+
+    nodes = [
+        {
+            "id": item["id"],
+            "title": item["title"],
+            "category": item["category"],
+            "tags": item["tags"],
+            "summary": item["summary"][:180]
+            + ("..." if len(item["summary"]) > 180 else ""),
+            "updated": item["updated"],
+            "saved": item["saved"],
+            "has_embedding": item["vec"] is not None,
+        }
+        for item in items
+    ]
+    return {
+        "mode": "hybrid-embedding" if uses_embeddings else "keyword-fallback",
+        "nodes": nodes,
+        "edges": list(best_by_pair.values()),
+    }
 
 
 @app.get("/api/notes/{note_id}/related")
@@ -1345,6 +1662,7 @@ def _prepare_chat_turn(payload: ChatRequest, uid: int) -> dict:
         "history": history,
         "scope_label": scope_label,
         "context_items": context_items,
+        "chunk_rows": chunk_rows,
         "retrieval_mode": retrieval_mode,
         "had_direct_match": had_direct_match,
     }
@@ -1451,6 +1769,77 @@ def _save_chat_turn(
     }
 
 
+def _enrich_document_sources(
+    sources: list[dict],
+    chunk_rows: list[dict],
+    prompt: str,
+) -> list[dict]:
+    if not sources or not chunk_rows:
+        return sources
+
+    by_filename: dict[str, list[dict]] = {}
+    by_document_id: dict[int, list[dict]] = {}
+    for row in chunk_rows:
+        by_filename.setdefault(str(row["filename"]).lower(), []).append(row)
+        by_document_id.setdefault(int(row["document_id"]), []).append(row)
+
+    prompt_terms = _keywords(prompt)
+    enriched: list[dict] = []
+
+    for source in sources:
+        item = dict(source)
+        title = str(item.get("title") or "").strip()
+        source_type = str(item.get("type") or "").lower()
+        document_id = item.get("document_id")
+        source_id = str(item.get("id") or "")
+        if document_id is None and source_id.startswith("doc-"):
+            try:
+                document_id = int(source_id[4:])
+            except ValueError:
+                document_id = None
+
+        chunks = (
+            by_document_id.get(int(document_id), [])
+            if document_id is not None
+            else by_filename.get(title.lower(), [])
+        )
+        if not chunks or not (
+            source_type == "document"
+            or item.get("document_id") is not None
+            or source_id.startswith("doc-")
+            or not source_type
+        ):
+            enriched.append(item)
+            continue
+
+        item["type"] = "document"
+        item["document_id"] = int(chunks[0]["document_id"])
+        ref_terms = _keywords(str(item.get("snippet") or "")) | prompt_terms
+        best = max(
+            chunks,
+            key=lambda chunk: len(ref_terms & _keywords(chunk["content"])),
+        )
+        if item.get("chunk_index") is None:
+            item["chunk_index"] = best["chunk_index"]
+        else:
+            cited_chunk = next(
+                (
+                    chunk
+                    for chunk in chunks
+                    if chunk["chunk_index"] == item["chunk_index"]
+                ),
+                None,
+            )
+            if cited_chunk is not None:
+                best = cited_chunk
+        if not item.get("snippet"):
+            content = best["content"]
+            item["snippet"] = content[:260] + ("..." if len(content) > 260 else "")
+        enriched.append(item)
+
+    return enriched
+
+
 @app.post("/api/chat")
 def chat_with_notes(
     payload: ChatRequest,
@@ -1471,6 +1860,9 @@ def chat_with_notes(
         )
         sources = _resolve_gemini_sources(prep, reply_text)
 
+    sources = _enrich_document_sources(
+        sources, prep["chunk_rows"], prep["prompt"]
+    )
     return _save_chat_turn(uid, prep, reply_text, sources, mode)
 
 
@@ -1493,6 +1885,9 @@ def chat_with_notes_stream(
         if not ai_ready:
             reply_text, sources = _build_fallback_reply(prep)
             yield _sse_event("token", {"text": reply_text})
+            sources = _enrich_document_sources(
+                sources, prep["chunk_rows"], prep["prompt"]
+            )
             saved = _save_chat_turn(uid, prep, reply_text, sources, mode)
             yield _sse_event("done", saved)
             return
@@ -1517,6 +1912,9 @@ def chat_with_notes_stream(
             return
 
         sources = _resolve_gemini_sources(prep, reply_text)
+        sources = _enrich_document_sources(
+            sources, prep["chunk_rows"], prep["prompt"]
+        )
         saved = _save_chat_turn(uid, prep, reply_text, sources, mode)
         yield _sse_event("done", saved)
 

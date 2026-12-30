@@ -1,4 +1,4 @@
-const TOKEN_KEY = 'brainspace_token'
+const LEGACY_TOKEN_KEY = 'brainspace_token'
 const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/+$/, '')
 
 export function apiUrl(path) {
@@ -8,28 +8,43 @@ export function apiUrl(path) {
   return `${API_BASE_URL}${normalized}`
 }
 
-export function getToken() {
-  return localStorage.getItem(TOKEN_KEY)
+export function clearLegacyToken() {
+  try {
+    localStorage.removeItem(LEGACY_TOKEN_KEY)
+  } catch (error) {
+    console.warn('Could not clear the legacy authentication token.', error)
+  }
 }
 
-export function setToken(token) {
-  localStorage.setItem(TOKEN_KEY, token)
-}
-
-export function clearToken() {
-  localStorage.removeItem(TOKEN_KEY)
+export async function logoutRequest() {
+  clearLegacyToken()
+  try {
+    const response = await fetch(apiUrl('/api/auth/logout'), {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'X-Requested-With': 'BrainSpace' },
+    })
+    if (!response.ok) {
+      console.warn('The server could not clear the authentication cookie.')
+    }
+  } catch (error) {
+    console.warn('Could not reach the server to clear the authentication cookie.', error)
+  }
 }
 
 export async function authFetch(url, options = {}) {
-  const token = getToken()
   const headers = new Headers(options.headers || {})
-  if (token) {
-    headers.set('Authorization', `Bearer ${token}`)
-  }
+  headers.set('X-Requested-With', 'BrainSpace')
 
-  const response = await fetch(apiUrl(url), { ...options, headers })
-  if (response.status === 401 && token) {
-    clearToken()
+  const response = await fetch(apiUrl(url), {
+    ...options,
+    headers,
+    credentials: 'include',
+  })
+
+  const isAuthRoute = String(url).startsWith('/api/auth/')
+  if (response.status === 401 && !isAuthRoute) {
+    clearLegacyToken()
     window.dispatchEvent(new Event('brainspace:unauthorized'))
   }
   return response

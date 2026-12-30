@@ -1,12 +1,17 @@
 from contextlib import closing
 import json
+import os
 from pathlib import Path
 import sqlite3
 from typing import Optional
 
+from dotenv import load_dotenv
+
 BASE_DIR = Path(__file__).resolve().parent.parent
-DB_PATH = BASE_DIR / "brainspace.db"
 ENV_PATH = BASE_DIR / ".env"
+load_dotenv(ENV_PATH)
+_env_db = os.getenv("DB_PATH", "").strip()
+DB_PATH = Path(_env_db) if _env_db else BASE_DIR / "brainspace.db"
 
 SEED_NOTES = [
     {
@@ -57,6 +62,7 @@ SEED_NOTES = [
 
 
 def get_connection() -> sqlite3.Connection:
+    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
@@ -69,7 +75,13 @@ def ensure_column(
     column: str,
     definition: str,
 ) -> None:
-    if table not in {"notes", "documents", "document_chunks", "chat_sessions"}:
+    if table not in {
+        "notes",
+        "documents",
+        "document_chunks",
+        "chat_sessions",
+        "users",
+    }:
         raise ValueError(f"Unsupported migration table: {table}")
     existing = {
         row["name"]
@@ -220,7 +232,8 @@ def init_db() -> None:
                 name TEXT NOT NULL,
                 email TEXT NOT NULL UNIQUE,
                 password_hash TEXT NOT NULL,
-                created_at TEXT NOT NULL
+                created_at TEXT NOT NULL,
+                token_version INTEGER NOT NULL DEFAULT 0
             )
             """
         )
@@ -246,6 +259,7 @@ def init_db() -> None:
             "user_id",
             "INTEGER REFERENCES users(id) ON DELETE CASCADE",
         )
+        ensure_column(conn, "users", "token_version", "INTEGER NOT NULL DEFAULT 0")
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_notes_user_id ON notes(user_id)"
         )

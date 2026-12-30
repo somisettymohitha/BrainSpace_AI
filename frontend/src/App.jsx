@@ -17,6 +17,7 @@ import {
   MessageSquare,
   MessageSquarePlus,
   NotebookPen,
+  Network,
   Pencil,
   Plus,
   RefreshCw,
@@ -31,15 +32,19 @@ import {
   Zap,
 } from 'lucide-react'
 import DocumentUploader from './components/DocumentUploader'
+import AccountModal from './components/AccountModal'
 import AuthScreen from './components/AuthScreen'
+import KnowledgeGraph from './components/KnowledgeGraph'
 import MarkdownText from './components/MarkdownText'
+import PassageCitationModal from './components/PassageCitationModal'
 import StudyTab from './components/StudyTab'
-import { authFetch, clearToken, getToken } from './lib/auth'
+import { authFetch, clearLegacyToken, logoutRequest } from './lib/auth'
 import { streamChat } from './lib/chatStream'
 
 const NAV_ITEMS = [
   { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
   { id: 'knowledge', label: 'Knowledge Base', icon: BookOpen },
+  { id: 'graph', label: 'Graph', icon: Network },
   { id: 'documents', label: 'Documents', icon: Upload },
   { id: 'assistant', label: 'AI Assistant', icon: Bot },
   { id: 'study', label: 'Study Mode', icon: GraduationCap },
@@ -88,6 +93,7 @@ export default function App() {
   const [apiError, setApiError] = useState('')
 
   const [showModal, setShowModal] = useState(false)
+  const [showAccountModal, setShowAccountModal] = useState(false)
   const [editingNote, setEditingNote] = useState(null)
   const [newTitle, setNewTitle] = useState('')
   const [newCategory, setNewCategory] = useState('AI Concepts')
@@ -111,6 +117,7 @@ export default function App() {
   const [reindexing, setReindexing] = useState(false)
   const [reindexStatus, setReindexStatus] = useState(null)
   const [relatedModal, setRelatedModal] = useState(null)
+  const [passageCitation, setPassageCitation] = useState(null)
 
   const chatEndRef = useRef(null)
 
@@ -202,8 +209,14 @@ export default function App() {
     }
   }, [])
 
-  const handleSignOut = useCallback(() => {
-    clearToken()
+  const handleSignOut = useCallback(async () => {
+    await logoutRequest()
+    setCurrentUser(null)
+    resetWorkspaceData()
+  }, [resetWorkspaceData])
+
+  const handleAccountDeleted = useCallback(() => {
+    setShowAccountModal(false)
     setCurrentUser(null)
     resetWorkspaceData()
   }, [resetWorkspaceData])
@@ -217,11 +230,7 @@ export default function App() {
     window.addEventListener('brainspace:unauthorized', handleUnauthorized)
 
     const restoreSession = async () => {
-      if (!getToken()) {
-        setAuthChecking(false)
-        return
-      }
-
+      clearLegacyToken()
       try {
         const response = await authFetch('/api/auth/me')
         if (!response.ok) {
@@ -230,7 +239,7 @@ export default function App() {
         setCurrentUser(await response.json())
         await loadWorkspace()
       } catch {
-        clearToken()
+        clearLegacyToken()
         resetWorkspaceData()
       } finally {
         setAuthChecking(false)
@@ -975,6 +984,15 @@ export default function App() {
             </div>
             <button
               type="button"
+              onClick={() => setShowAccountModal(true)}
+              aria-label="Account settings"
+              title="Account settings"
+              className="inline-flex shrink-0 items-center justify-center rounded-lg border border-slate-700 p-1.5 text-slate-300 hover:bg-slate-800 hover:text-white cursor-pointer"
+            >
+              <Settings2 className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
               onClick={handleSignOut}
               className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-slate-700 px-2.5 py-1.5 text-xs text-slate-300 hover:bg-slate-800 hover:text-white cursor-pointer"
             >
@@ -1437,14 +1455,43 @@ export default function App() {
                                     : 'Keyword'}
                                 </span>
                               )}
-                              {msg.sources?.map((src) => (
-                                <span
-                                  key={`${src.type || 'src'}-${src.id}`}
-                                  className="text-[11px] px-2 py-0.5 rounded-md bg-slate-900/90 text-indigo-300 border border-indigo-500/20"
-                                >
-                                  {src.type === 'document' ? 'Doc' : 'Note'}: {src.title}
-                                </span>
-                              ))}
+                              {msg.sources?.map((src) => {
+                                const key = `${src.type || 'src'}-${src.id}`
+                                const label = `${src.type === 'document' ? 'Doc' : 'Note'}: ${src.title}`
+                                const passageLabel =
+                                  src.type === 'document' &&
+                                  src.chunk_index !== undefined &&
+                                  src.chunk_index !== null
+                                    ? ` · Passage ${Number(src.chunk_index) + 1}`
+                                    : ''
+
+                                if (
+                                  src.type === 'document' &&
+                                  src.document_id !== undefined &&
+                                  src.document_id !== null
+                                ) {
+                                  return (
+                                    <button
+                                      key={key}
+                                      type="button"
+                                      onClick={() => setPassageCitation(src)}
+                                      className="text-[11px] px-2 py-0.5 rounded-md bg-slate-900/90 text-indigo-300 border border-indigo-500/20 hover:border-indigo-400/50 hover:text-indigo-200 cursor-pointer"
+                                    >
+                                      {label}
+                                      {passageLabel}
+                                    </button>
+                                  )
+                                }
+
+                                return (
+                                  <span
+                                    key={key}
+                                    className="text-[11px] px-2 py-0.5 rounded-md bg-slate-900/90 text-indigo-300 border border-indigo-500/20"
+                                  >
+                                    {label}
+                                  </span>
+                                )
+                              })}
                             </div>
 
                             <button
@@ -1496,6 +1543,18 @@ export default function App() {
               </form>
             </section>
           </div>
+        )}
+
+        {activeTab === 'graph' && (
+          <KnowledgeGraph
+            onSelectNote={(noteId) => {
+              const target = notes.find((note) => note.id === noteId)
+              if (target) {
+                setActiveTab('knowledge')
+                openEditModal(target)
+              }
+            }}
+          />
         )}
 
         {/* Settings & Vector Index Controls */}
@@ -1868,8 +1927,24 @@ export default function App() {
                 ))}
               </div>
             )}
+
           </div>
         </div>
+      )}
+
+      {showAccountModal && (
+        <AccountModal
+          user={currentUser}
+          onClose={() => setShowAccountModal(false)}
+          onAccountDeleted={handleAccountDeleted}
+        />
+      )}
+      {passageCitation && (
+        <PassageCitationModal
+          key={passageCitation.document_id}
+          citation={passageCitation}
+          onClose={() => setPassageCitation(null)}
+        />
       )}
     </div>
   )

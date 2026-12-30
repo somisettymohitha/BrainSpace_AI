@@ -1,4 +1,4 @@
-import { apiUrl, clearToken, getToken } from './auth'
+import { apiUrl, clearLegacyToken } from './auth'
 
 export async function streamChat({
   payload,
@@ -8,21 +8,19 @@ export async function streamChat({
   onError,
   signal,
 }) {
-  const token = getToken()
-  const headers = { 'Content-Type': 'application/json' }
-  if (token) {
-    headers.Authorization = `Bearer ${token}`
-  }
-
   const response = await fetch(apiUrl('/api/chat/stream'), {
     method: 'POST',
-    headers,
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Requested-With': 'BrainSpace',
+    },
+    credentials: 'include',
     body: JSON.stringify(payload),
     signal,
   })
 
-  if (response.status === 401 && token) {
-    clearToken()
+  if (response.status === 401) {
+    clearLegacyToken()
     window.dispatchEvent(new Event('brainspace:unauthorized'))
     throw new Error('Session expired. Please sign in again.')
   }

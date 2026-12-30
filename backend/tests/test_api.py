@@ -15,6 +15,8 @@ import app.main as app_main
 @pytest.fixture()
 def unauthenticated_client(tmp_path, monkeypatch):
     db_file = tmp_path / "test_brainspace.db"
+    app_auth.reset_rate_limits()
+    monkeypatch.setenv("AUTH_RATE_LIMIT_ENABLED", "false")
 
     def fake_get_connection():
         conn = sqlite3.connect(str(db_file), check_same_thread=False)
@@ -55,7 +57,17 @@ def client(unauthenticated_client):
     return unauthenticated_client
 
 
-def create_sample_note(client, **overrides):
+def register_user(client, name, email, password="test-password-123"):
+    response = client.post(
+        "/api/auth/register",
+        json={"name": name, "email": email, "password": password},
+    )
+    assert response.status_code == 201, response.text
+    data = response.json()
+    return data["user"], {"Authorization": f"Bearer {data['access_token']}"}
+
+
+def create_sample_note(client, headers=None, **overrides):
     payload = {
         "title": "Vector Search Basics",
         "category": "AI Concepts",
@@ -64,7 +76,7 @@ def create_sample_note(client, **overrides):
         "saved": False,
     }
     payload.update(overrides)
-    response = client.post("/api/notes", json=payload)
+    response = client.post("/api/notes", json=payload, headers=headers)
     assert response.status_code == 201, response.text
     return response.json()
 
@@ -317,6 +329,23 @@ def test_legacy_schema_migration_preserves_existing_rows(tmp_path, monkeypatch):
     )
     conn.execute(
         """
+        CREATE TABLE users (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL,
+            email TEXT NOT NULL UNIQUE,
+            password_hash TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        """
+        INSERT INTO users (name, email, password_hash, created_at)
+        VALUES ('Existing user', 'existing@example.com', 'legacy-hash', 'Yesterday')
+        """
+    )
+    conn.execute(
+        """
         INSERT INTO notes (title, category, tags, updated, saved, summary)
         VALUES ('Existing note', 'Backend', '["SQLite"]', 'Yesterday', 0, 'Keep me')
         """
@@ -358,11 +387,16 @@ def test_legacy_schema_migration_preserves_existing_rows(tmp_path, monkeypatch):
         user_table = migrated.execute(
             "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'users'"
         ).fetchone()
+        user = migrated.execute(
+            "SELECT name, token_version FROM users WHERE email = ?",
+            ("existing@example.com",),
+        ).fetchone()
 
     assert tuple(note) == ("Existing note", None)
     assert tuple(document) == ("existing.txt", None)
     assert tuple(session) == ("Existing session", None)
     assert user_table is not None
+    assert tuple(user) == ("Existing user", 0)
 
 
 def test_notes_crud_and_tag_deduplication(client):
@@ -475,6 +509,7 @@ def test_related_notes_keyword_fallback(client):
 
 
 def test_notes_suggest_fallback_and_auth(client):
+    client.cookies.clear()
     unauthorized = client.post(
         "/api/notes/suggest",
         json={"summary": "FastAPI testing"},
@@ -707,3 +742,288 @@ def test_study_mode_fallback_behavior(client):
         json={"mode": "quiz", "count": 2, "scope": "notes"},
     )
     assert quiz_response.status_code == 400
+
+
+def test_cookie_auth_csrf_and_logout(unauthenticated_client):
+    registration = unauthenticated_client.post(
+        "/api/auth/register",
+        json={
+            "name": "Cookie User",
+            "email": "cookie@example.com",
+            "password": "cookie-password-123",
+        },
+    )
+    assert registration.status_code == 201
+    assert "httponly" in registration.headers["set-cookie"].lower()
+    assert unauthenticated_client.get("/api/auth/me").json() == registration.json()["user"]
+
+    blocked = unauthenticated_client.post(
+        "/api/notes",
+        headers={"Origin": "https://attacker.example"},
+        json={
+            "title": "Blocked",
+            "category": "Security",
+            "summary": "This cookie-authenticated request must be rejected.",
+        },
+    )
+    assert blocked.status_code == 403
+
+    bearer_note = unauthenticated_client.post(
+        "/api/notes",
+        headers={
+            "Authorization": f"Bearer {registration.json()['access_token']}",
+            "Origin": "https://attacker.example",
+        },
+        json={
+            "title": "Bearer client",
+            "category": "Security",
+            "summary": "Bearer API clients remain supported.",
+        },
+    )
+    assert bearer_note.status_code == 201
+
+    logout = unauthenticated_client.post("/api/auth/logout")
+    assert logout.status_code == 200
+    assert unauthenticated_client.get("/api/auth/me").status_code == 401
+
+
+def test_password_change_revokes_existing_tokens(client):
+    old_token = client.headers["Authorization"].split(" ", 1)[1]
+    changed = client.post(
+        "/api/auth/change-password",
+        json={
+            "current_password": "test-password-123",
+            "new_password": "updated-password-456",
+        },
+    )
+    assert changed.status_code == 200
+    assert changed.json()["updated"] is True
+    assert "httponly" in changed.headers["set-cookie"].lower()
+    fresh_token = changed.json()["access_token"]
+    assert client.get(
+        "/api/auth/me", headers={"Authorization": f"Bearer {old_token}"}
+    ).status_code == 401
+    client.headers.pop("Authorization")
+    assert client.get("/api/auth/me").status_code == 200
+    assert client.get(
+        "/api/auth/me", headers={"Authorization": f"Bearer {fresh_token}"}
+    ).status_code == 200
+
+    login = client.post(
+        "/api/auth/login",
+        json={"email": "owner@example.com", "password": "updated-password-456"},
+    )
+    assert login.status_code == 200
+    client.headers["Authorization"] = f"Bearer {login.json()['access_token']}"
+    assert client.get("/api/auth/me").status_code == 200
+
+
+def test_account_deletion_removes_owned_data(client):
+    create_sample_note(client)
+    session = client.post("/api/chat/sessions", json={"title": "Delete with account"})
+    assert session.status_code == 201
+
+    deleted = client.request(
+        "DELETE",
+        "/api/auth/account",
+        json={"password": "test-password-123"},
+    )
+    assert deleted.status_code == 200
+    assert deleted.json()["deleted"] is True
+    assert client.get("/api/auth/me").status_code == 401
+
+    with closing(app_db.get_connection()) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM notes").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM chat_sessions").fetchone()[0] == 0
+
+
+def test_auth_rate_limit(monkeypatch, client):
+    monkeypatch.setenv("AUTH_RATE_LIMIT_ENABLED", "true")
+    monkeypatch.setenv("AUTH_RATE_LIMIT_MAX", "1")
+    app_auth.reset_rate_limits()
+    credentials = {"email": "unknown@example.com", "password": "wrong-password"}
+    assert client.post("/api/auth/login", json=credentials).status_code == 401
+    limited = client.post("/api/auth/login", json=credentials)
+    assert limited.status_code == 429
+    assert "Retry-After" in limited.headers
+
+
+def test_get_connection_creates_database_parent(tmp_path, monkeypatch):
+    db_path = tmp_path / "persistent" / "nested" / "app.sqlite3"
+    monkeypatch.setattr(app_db, "DB_PATH", db_path)
+    with closing(app_db.get_connection()):
+        assert db_path.is_file()
+
+
+def test_knowledge_graph_endpoint_returns_nodes_and_edges(unauthenticated_client):
+    _, headers = register_user(
+        unauthenticated_client, "Dan", "dan@example.com"
+    )
+    first = create_sample_note(
+        unauthenticated_client,
+        headers,
+        title="Graph Node Concepts",
+        category="Research",
+        tags=["Graph", "Shared"],
+        summary="Knowledge graph nodes connect semantic concepts.",
+    )
+    second = create_sample_note(
+        unauthenticated_client,
+        headers,
+        title="Graph Edge Concepts",
+        category="Research",
+        tags=["shared", "Search"],
+        summary="Graph edges connect semantic concepts and related ideas.",
+    )
+
+    response = unauthenticated_client.get("/api/notes/graph", headers=headers)
+    assert response.status_code == 200
+    data = response.json()
+    assert data["mode"] == "keyword-fallback"
+    assert {node["id"] for node in data["nodes"]} == {first["id"], second["id"]}
+
+    edge = next(
+        edge
+        for edge in data["edges"]
+        if {edge["source"], edge["target"]} == {first["id"], second["id"]}
+    )
+    assert edge["mode"] == "keyword"
+    assert set(edge["shared_tags"]) == {"shared"}
+    assert edge["weight"] >= 0.18
+    assert (
+        unauthenticated_client.get(
+            "/api/notes/graph",
+            params={"max_edges_per_node": 0},
+            headers=headers,
+        ).status_code
+        == 422
+    )
+
+
+def test_chat_citations_include_document_id_and_chunk_index(unauthenticated_client):
+    _, headers = register_user(
+        unauthenticated_client, "Eve", "eve@example.com"
+    )
+    content = (
+        b"Raft consensus guarantees leader election and replicated log safety."
+    )
+    upload = unauthenticated_client.post(
+        "/api/upload",
+        files={"file": ("consensus.txt", content, "text/plain")},
+        headers=headers,
+    )
+    assert upload.status_code == 201
+    doc_id = upload.json()["id"]
+    chat = unauthenticated_client.post(
+        "/api/chat",
+        json={
+            "message": "How does Raft consensus work?",
+            "scope": "documents",
+        },
+        headers=headers,
+    )
+    assert chat.status_code == 200
+    sources = chat.json()["sources"]
+    assert len(sources) >= 1
+    doc_source = next(source for source in sources if source["title"] == "consensus.txt")
+    assert doc_source["document_id"] == doc_id
+    assert doc_source["chunk_index"] == 0
+
+
+def test_cookie_auth_logout_password_change_and_account_deletion(
+    unauthenticated_client,
+):
+    user, headers = register_user(
+        unauthenticated_client,
+        "Carol",
+        "carol@example.com",
+        "OldPass123!",
+    )
+    assert unauthenticated_client.get("/api/auth/me").status_code == 200
+    assert "brainspace_session" in unauthenticated_client.cookies
+
+    logout = unauthenticated_client.post("/api/auth/logout")
+    assert logout.status_code == 200
+    assert unauthenticated_client.get("/api/auth/me").status_code == 401
+    assert unauthenticated_client.post(
+        "/api/auth/login",
+        json={"email": user["email"], "password": "OldPass123!"},
+    ).status_code == 200
+
+    create_sample_note(
+        unauthenticated_client,
+        headers,
+        title="Carol Private Note",
+    )
+
+    bad_password = unauthenticated_client.post(
+        "/api/auth/change-password",
+        json={
+            "current_password": "Wrong",
+            "new_password": "NewPassword123!",
+        },
+    )
+    assert bad_password.status_code == 401
+
+    old_token = unauthenticated_client.cookies.get("brainspace_session")
+    changed_password = unauthenticated_client.post(
+        "/api/auth/change-password",
+        json={
+            "current_password": "OldPass123!",
+            "new_password": "NewPassword123!",
+        },
+    )
+    assert changed_password.status_code == 200
+    stale_check = unauthenticated_client.get(
+        "/api/auth/me",
+        headers={"Authorization": f"Bearer {old_token}"},
+    )
+    assert stale_check.status_code == 401
+    assert unauthenticated_client.get("/api/auth/me").status_code == 200
+
+    csrf_block = unauthenticated_client.post(
+        "/api/notes",
+        json={
+            "title": "Evil",
+            "category": "General",
+            "tags": ["x"],
+            "summary": "CSRF test",
+        },
+        headers={"Origin": "https://evil.example"},
+    )
+    assert csrf_block.status_code == 403
+
+    delete_bad = unauthenticated_client.request(
+        "DELETE",
+        "/api/auth/account",
+        json={"password": "Wrong"},
+    )
+    assert delete_bad.status_code == 401
+
+    delete_ok = unauthenticated_client.request(
+        "DELETE",
+        "/api/auth/account",
+        json={"password": "NewPassword123!"},
+    )
+    assert delete_ok.status_code == 200
+    assert delete_ok.json()["deleted"] is True
+    assert unauthenticated_client.get("/api/auth/me").status_code == 401
+
+    relogin = unauthenticated_client.post(
+        "/api/auth/login",
+        json={
+            "email": user["email"],
+            "password": "NewPassword123!",
+        },
+    )
+    assert relogin.status_code == 401
+    with closing(app_db.get_connection()) as conn:
+        assert conn.execute(
+            "SELECT COUNT(*) FROM users WHERE email = ?",
+            (user["email"],),
+        ).fetchone()[0] == 0
+        assert conn.execute(
+            "SELECT COUNT(*) FROM notes WHERE title = ?",
+            ("Carol Private Note",),
+        ).fetchone()[0] == 0

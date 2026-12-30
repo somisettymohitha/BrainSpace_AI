@@ -17,7 +17,7 @@ import {
   Sparkles,
   User,
 } from 'lucide-react'
-import { apiUrl, setToken } from '../lib/auth'
+import { apiUrl, clearLegacyToken } from '../lib/auth'
 
 const PREVIEW_TABS = [
   { id: 'chat', label: 'RAG Chat', icon: MessageSquare },
@@ -87,7 +87,11 @@ export default function AuthScreen({ onAuthenticated }) {
 
       const res = await fetch(apiUrl(endpoint), {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'BrainSpace',
+        },
+        credentials: 'include',
         body: JSON.stringify(body),
       })
 
@@ -109,11 +113,11 @@ export default function AuthScreen({ onAuthenticated }) {
         )
       }
 
-      if (!data.access_token || !data.user) {
+      if (!data.user) {
         throw new Error('Server returned an unexpected response.')
       }
 
-      setToken(data.access_token)
+      clearLegacyToken()
       onAuthenticated(data.user)
     } catch (err) {
       setError(err.message || 'Authentication failed.')
