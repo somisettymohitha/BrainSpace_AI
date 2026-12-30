@@ -19,3 +19,4 @@ frontend/dist/
 
 # PyCharm IDE settings
 .idea/
+.vscode/
