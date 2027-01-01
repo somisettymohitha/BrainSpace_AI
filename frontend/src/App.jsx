@@ -13,7 +13,6 @@ import {
   Lightbulb,
   Link2,
   Loader2,
-  LogOut,
   MessageSquare,
   MessageSquarePlus,
   NotebookPen,
@@ -29,16 +28,26 @@ import {
   Trash2,
   Upload,
   X,
-  Zap,
 } from 'lucide-react'
 import DocumentUploader from './components/DocumentUploader'
-import AccountModal from './components/AccountModal'
 import AuthScreen from './components/AuthScreen'
 import KnowledgeGraph from './components/KnowledgeGraph'
 import MarkdownText from './components/MarkdownText'
 import PassageCitationModal from './components/PassageCitationModal'
+import SettingsPanel from './components/SettingsPanel'
 import StudyTab from './components/StudyTab'
-import { authFetch, clearLegacyToken, logoutRequest } from './lib/auth'
+import {
+  DEFAULT_USER_PREFS,
+  loadUserPrefs,
+  saveUserPrefs,
+} from './lib/userPrefs'
+import {
+  authFetch,
+  changePasswordRequest,
+  clearLegacyToken,
+  deleteAccountRequest,
+  logoutRequest,
+} from './lib/auth'
 import { streamChat } from './lib/chatStream'
 
 const NAV_ITEMS = [
@@ -79,6 +88,7 @@ async function parseError(response, fallback) {
 export default function App() {
   const [activeTab, setActiveTab] = useState('dashboard')
   const [currentUser, setCurrentUser] = useState(null)
+  const [userPrefs, setUserPrefs] = useState(DEFAULT_USER_PREFS)
   const [authChecking, setAuthChecking] = useState(true)
   const [notes, setNotes] = useState([])
   const [documents, setDocuments] = useState([])
@@ -93,13 +103,14 @@ export default function App() {
   const [apiError, setApiError] = useState('')
 
   const [showModal, setShowModal] = useState(false)
-  const [showAccountModal, setShowAccountModal] = useState(false)
   const [editingNote, setEditingNote] = useState(null)
   const [newTitle, setNewTitle] = useState('')
   const [newCategory, setNewCategory] = useState('AI Concepts')
   const [newTags, setNewTags] = useState('')
   const [newSummary, setNewSummary] = useState('')
-  const [noteViewMode, setNoteViewMode] = useState('write')
+  const [noteViewMode, setNoteViewMode] = useState(
+    DEFAULT_USER_PREFS.defaultEditorMode
+  )
   const [savingNote, setSavingNote] = useState(false)
   const [suggestingNote, setSuggestingNote] = useState(false)
   const [suggestStatus, setSuggestStatus] = useState(null)
@@ -216,10 +227,25 @@ export default function App() {
   }, [resetWorkspaceData])
 
   const handleAccountDeleted = useCallback(() => {
-    setShowAccountModal(false)
     setCurrentUser(null)
     resetWorkspaceData()
   }, [resetWorkspaceData])
+
+  const handlePrefsChange = useCallback(
+    (next) => {
+      setUserPrefs(next)
+      if (currentUser) saveUserPrefs(currentUser, next)
+    },
+    [currentUser]
+  )
+
+  const handleSettingsDeleteAccount = useCallback(
+    async (password) => {
+      await deleteAccountRequest(password)
+      handleAccountDeleted()
+    },
+    [handleAccountDeleted]
+  )
 
   useEffect(() => {
     const handleUnauthorized = () => {
@@ -251,6 +277,23 @@ export default function App() {
       window.removeEventListener('brainspace:unauthorized', handleUnauthorized)
     }
   }, [handleSignOut, loadWorkspace, resetWorkspaceData])
+
+  useEffect(() => {
+    const prefs = currentUser ? loadUserPrefs(currentUser) : DEFAULT_USER_PREFS
+    setUserPrefs(prefs)
+  }, [currentUser])
+
+  useEffect(() => {
+    setSortBy(
+      userPrefs.defaultNoteSort === 'created'
+        ? 'newest'
+        : userPrefs.defaultNoteSort === 'title'
+          ? 'az'
+          : 'updated'
+    )
+    setNoteViewMode(userPrefs.defaultEditorMode)
+    setChatScope(userPrefs.defaultChatScope)
+  }, [userPrefs])
 
   useEffect(() => {
     if (activeTab === 'assistant') {
@@ -337,7 +380,7 @@ export default function App() {
     setNewTags('')
     setNewSummary('')
     setModalError('')
-    setNoteViewMode('write')
+    setNoteViewMode(userPrefs.defaultEditorMode)
     setSuggestStatus(null)
     setShowModal(true)
   }
@@ -349,7 +392,7 @@ export default function App() {
     setNewTags(note.tags.join(', '))
     setNewSummary(note.summary)
     setModalError('')
-    setNoteViewMode('write')
+    setNoteViewMode(userPrefs.defaultEditorMode)
     setSuggestStatus(null)
     setShowModal(true)
   }
@@ -367,7 +410,7 @@ export default function App() {
     setNewTags('AI, Gemini')
     setNewSummary(msg.text)
     setModalError('')
-    setNoteViewMode('write')
+    setNoteViewMode(userPrefs.defaultEditorMode)
     setSuggestStatus(null)
     setShowModal(true)
   }
@@ -490,6 +533,16 @@ export default function App() {
     } finally {
       setDeletingId(null)
     }
+  }
+
+  function requestDeleteNote(note) {
+    if (
+      userPrefs.confirmBeforeDelete &&
+      !window.confirm(`Delete "${note.title}"? This cannot be undone.`)
+    ) {
+      return
+    }
+    handleDeleteNote(note.id)
   }
 
   async function handleAutoSuggestNote() {
@@ -843,7 +896,7 @@ export default function App() {
                 type="button"
                 aria-label={`Delete ${note.title}`}
                 disabled={deletingId === note.id}
-                onClick={() => handleDeleteNote(note.id)}
+                onClick={() => requestDeleteNote(note)}
                 className="p-1 rounded-lg text-slate-500 hover:text-rose-400 hover:bg-rose-500/10 transition-colors disabled:opacity-50 cursor-pointer"
               >
                 <Trash2 className="w-4 h-4" />
@@ -883,13 +936,6 @@ export default function App() {
       : backendStatus === 'offline'
         ? 'text-rose-400'
         : 'text-slate-400'
-
-  const statusLabel =
-    backendStatus === 'online'
-      ? 'Connected'
-      : backendStatus === 'offline'
-        ? 'Offline'
-        : 'Checking...'
 
   const aiSubtitle = backendInfo?.ai_enabled
     ? `Hybrid Semantic RAG · ${backendInfo.ai_model}`
@@ -959,48 +1005,26 @@ export default function App() {
           </nav>
         </div>
 
-        <div className="mt-8 rounded-xl border border-slate-800 bg-slate-900/60 p-3.5">
-          <div className={`flex items-center gap-2 text-xs font-medium mb-1 ${statusColor}`}>
-            <Zap className="w-3.5 h-3.5" />
-            <span>API {statusLabel}</span>
+        <button
+          type="button"
+          onClick={() => setActiveTab('settings')}
+          className="mt-8 flex w-full items-center gap-2.5 rounded-xl border border-slate-800 bg-slate-900/70 px-3 py-2.5 text-left transition hover:bg-slate-800/80"
+        >
+          <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-indigo-500/20 text-sm font-semibold text-indigo-300">
+            {(userPrefs.displayName || currentUser?.email || 'U')
+              .trim()
+              .charAt(0)
+              .toUpperCase()}
           </div>
-          <p className="text-xs text-slate-400 leading-relaxed">
-            {backendStatus === 'online'
-              ? backendInfo?.ai_enabled
-                ? `${embeddedNotes}/${notes.length} notes · ${embeddedChunks}/${totalChunks} chunks indexed`
-                : 'Synced with FastAPI + SQLite (brainspace.db).'
-              : backendStatus === 'offline'
-                ? 'Start uvicorn in backend/ to load live notes.'
-                : 'Connecting to http://127.0.0.1:8000...'}
-          </p>
-          <div className="mt-3 flex items-center justify-between gap-2 border-t border-slate-800 pt-3">
-            <div className="min-w-0">
-              <p className="truncate text-xs font-medium text-slate-200">
-                {currentUser.name}
-              </p>
-              <p className="truncate text-[11px] text-slate-500">
-                {currentUser.email}
-              </p>
-            </div>
-            <button
-              type="button"
-              onClick={() => setShowAccountModal(true)}
-              aria-label="Account settings"
-              title="Account settings"
-              className="inline-flex shrink-0 items-center justify-center rounded-lg border border-slate-700 p-1.5 text-slate-300 hover:bg-slate-800 hover:text-white cursor-pointer"
-            >
-              <Settings2 className="w-3.5 h-3.5" />
-            </button>
-            <button
-              type="button"
-              onClick={handleSignOut}
-              className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-slate-700 px-2.5 py-1.5 text-xs text-slate-300 hover:bg-slate-800 hover:text-white cursor-pointer"
-            >
-              <LogOut className="w-3.5 h-3.5" />
-              <span>Sign Out</span>
-            </button>
+          <div className="min-w-0 flex-1">
+            <p className="truncate text-xs font-medium text-white">
+              {userPrefs.displayName || 'Account'}
+            </p>
+            <p className="truncate text-[11px] text-slate-400">
+              {currentUser?.email || 'Workspace'}
+            </p>
           </div>
-        </div>
+        </button>
       </aside>
 
       {/* Main Content */}
@@ -1280,6 +1304,7 @@ export default function App() {
             </p>
             <DocumentUploader
               onNoteCreated={loadWorkspace}
+              confirmBeforeDelete={userPrefs.confirmBeforeDelete}
               onAskDocument={(docId) => {
                 setChatScope(`doc:${docId}`)
                 setActiveTab('assistant')
@@ -1293,6 +1318,7 @@ export default function App() {
             notes={notes}
             documents={documents}
             aiEnabled={Boolean(backendInfo?.ai_enabled)}
+            defaultMode={userPrefs.defaultStudyMode}
           />
         )}
 
@@ -1557,129 +1583,33 @@ export default function App() {
           />
         )}
 
-        {/* Settings & Vector Index Controls */}
         {activeTab === 'settings' && (
-          <section className="max-w-2xl space-y-4">
-            <div className="rounded-2xl border border-slate-800 bg-slate-900/60 p-6 space-y-4">
-              <div className="flex items-center justify-between gap-4">
-                <h3 className="text-base font-semibold text-white">
-                  Environment &amp; API Configuration
-                </h3>
-                <button
-                  type="button"
-                  onClick={loadWorkspace}
-                  className="inline-flex items-center gap-1.5 rounded-xl border border-slate-700 hover:bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-200 cursor-pointer"
-                >
-                  <RefreshCw className={`w-3.5 h-3.5 ${loadingNotes ? 'animate-spin' : ''}`} />
-                  <span>Test Connection</span>
-                </button>
-              </div>
-              <div className="rounded-xl border border-slate-800 bg-slate-950 p-4 text-xs font-mono text-slate-300 space-y-1.5">
-                <p>Frontend: http://localhost:5173</p>
-                <p>Backend Proxy: /api → http://127.0.0.1:8000</p>
-                <p>
-                  Status: <span className={statusColor}>{statusLabel}</span>
-                </p>
-                {backendInfo && (
-                  <>
-                    <p>Service: {backendInfo.service}</p>
-                    <p>Notes Embedded: {embeddedNotes} / {backendInfo.notes_count}</p>
-                    <p>Doc Chunks Embedded: {embeddedChunks} / {totalChunks}</p>
-                    <p>Chat Sessions: {backendInfo.sessions_count ?? 0}</p>
-                    <p>Chat Model: {backendInfo.ai_model}</p>
-                    <p>Embed Model: {backendInfo.embed_model}</p>
-                  </>
-                )}
-              </div>
-            </div>
-
-            <div className="rounded-2xl border border-slate-800 bg-slate-900/60 p-6 space-y-3">
-              <div className="flex items-center gap-2 text-sm font-semibold text-white">
-                <Sparkles className="w-4 h-4 text-emerald-400" />
-                <span>Semantic Search Index</span>
-              </div>
-              <p className="text-xs text-slate-400 leading-relaxed">
-                New notes and uploaded documents are embedded automatically. Run this once to generate embeddings for older notes and passages created before this upgrade.
-              </p>
-
-              {reindexStatus && (
-                <div
-                  className={`rounded-xl border px-3 py-2 text-xs ${
-                    reindexStatus.type === 'error'
-                      ? 'border-rose-500/40 bg-rose-500/10 text-rose-200'
-                      : reindexStatus.type === 'warning'
-                        ? 'border-amber-500/40 bg-amber-500/10 text-amber-200'
-                        : 'border-emerald-500/40 bg-emerald-500/10 text-emerald-200'
-                  }`}
-                >
-                  {reindexStatus.text}
-                </div>
-              )}
-
-              <div className="flex flex-wrap gap-2.5 pt-1">
-                <button
-                  type="button"
-                  disabled={reindexing}
-                  onClick={() => handleReindex(false)}
-                  className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 px-3.5 py-2 text-xs font-medium text-white disabled:opacity-60 cursor-pointer"
-                >
-                  {reindexing && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-                  <span>Generate Missing Embeddings</span>
-                </button>
-                <button
-                  type="button"
-                  disabled={reindexing}
-                  onClick={() => handleReindex(true)}
-                  className="rounded-xl border border-slate-700 hover:bg-slate-800 px-3.5 py-2 text-xs font-medium text-slate-200 disabled:opacity-60 cursor-pointer"
-                >
-                  Rebuild Full Index
-                </button>
-                <button
-                  type="button"
-                  onClick={handleExportBackup}
-                  className="rounded-xl border border-slate-700 hover:bg-slate-800 px-3.5 py-2 text-xs font-medium text-slate-200 inline-flex items-center cursor-pointer"
-                >
-                  Export Backup (JSON)
-                </button>
-                <label
-                  className={`rounded-xl border border-slate-700 hover:bg-slate-800 px-3.5 py-2 text-xs font-medium text-slate-200 inline-flex items-center cursor-pointer ${
-                    importingBackup ? 'opacity-60 pointer-events-none' : ''
-                  }`}
-                >
-                  {importingBackup ? 'Importing...' : 'Import Backup (JSON)'}
-                  <input
-                    type="file"
-                    accept=".json,application/json"
-                    className="hidden"
-                    disabled={importingBackup}
-                    onChange={handleImportBackup}
-                  />
-                </label>
-                <label className="inline-flex items-center gap-2 text-xs text-slate-400 cursor-pointer select-none">
-                  <input
-                    type="checkbox"
-                    checked={overwriteImport}
-                    onChange={(e) => setOverwriteImport(e.target.checked)}
-                    className="rounded border-slate-700 bg-slate-900 accent-indigo-500"
-                  />
-                  <span>Overwrite matching titles</span>
-                </label>
-              </div>
-              {importStatus && (
-                <div
-                  className={`rounded-xl border px-3 py-2 text-xs ${
-                    importStatus.type === 'error'
-                      ? 'border-rose-500/30 bg-rose-500/10 text-rose-200'
-                      : importStatus.type === 'warning'
-                        ? 'border-amber-500/30 bg-amber-500/10 text-amber-200'
-                        : 'border-emerald-500/30 bg-emerald-500/10 text-emerald-200'
-                  }`}
-                >
-                  {importStatus.text}
-                </div>
-              )}
-            </div>
-          </section>
+          <SettingsPanel
+            user={currentUser}
+            prefs={userPrefs}
+            onPrefsChange={handlePrefsChange}
+            notesIndexed={embeddedNotes}
+            notesTotal={notes.length}
+            chunksIndexed={embeddedChunks}
+            chunksTotal={totalChunks}
+            chatSessions={sessions.length}
+            indexBusy={reindexing}
+            onReindexMissing={() => handleReindex(false)}
+            onRebuildIndex={() => handleReindex(true)}
+            onExportBackup={handleExportBackup}
+            onImportBackup={handleImportBackup}
+            importingBackup={importingBackup}
+            importStatus={importStatus}
+            reindexStatus={reindexStatus}
+            overwriteImport={overwriteImport}
+            onToggleOverwrite={setOverwriteImport}
+            backendStatus={backendStatus}
+            backendInfo={backendInfo}
+            onTestConnection={loadWorkspace}
+            onChangePassword={changePasswordRequest}
+            onDeleteAccount={handleSettingsDeleteAccount}
+            onLogout={handleSignOut}
+          />
         )}
       </main>
 
@@ -1932,13 +1862,6 @@ export default function App() {
         </div>
       )}
 
-      {showAccountModal && (
-        <AccountModal
-          user={currentUser}
-          onClose={() => setShowAccountModal(false)}
-          onAccountDeleted={handleAccountDeleted}
-        />
-      )}
       {passageCitation && (
         <PassageCitationModal
           key={passageCitation.document_id}

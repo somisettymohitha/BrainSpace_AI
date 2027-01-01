@@ -16,8 +16,13 @@ import { authFetch } from '../lib/auth'
 
 const OPTION_LABELS = ['A', 'B', 'C', 'D']
 
-export default function StudyTab({ notes = [], documents = [], aiEnabled = false }) {
-  const [mode, setMode] = useState('flashcards')
+export default function StudyTab({
+  notes = [],
+  documents = [],
+  aiEnabled = false,
+  defaultMode = 'flashcards',
+}) {
+  const [mode, setMode] = useState(defaultMode)
   const [scopeValue, setScopeValue] = useState('all')
   const [count, setCount] = useState(5)
 

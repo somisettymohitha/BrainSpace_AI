@@ -1,6 +1,9 @@
 from contextlib import closing
+import hashlib
 import json
 import sqlite3
+from unittest.mock import patch
+from urllib.parse import parse_qs, urlsplit
 
 from fastapi.testclient import TestClient
 import jwt
@@ -9,6 +12,7 @@ import pytest
 import app.auth as app_auth
 import app.ai_service as app_ai
 import app.database as app_db
+import app.email_service as app_email
 import app.main as app_main
 
 
@@ -391,12 +395,40 @@ def test_legacy_schema_migration_preserves_existing_rows(tmp_path, monkeypatch):
             "SELECT name, token_version FROM users WHERE email = ?",
             ("existing@example.com",),
         ).fetchone()
+        reset_token_columns = {
+            row["name"]: row["type"]
+            for row in migrated.execute(
+                "PRAGMA table_info(password_reset_tokens)"
+            ).fetchall()
+        }
+        reset_token_foreign_key = migrated.execute(
+            "PRAGMA foreign_key_list(password_reset_tokens)"
+        ).fetchone()
+        reset_token_index = migrated.execute(
+            """
+            SELECT name FROM sqlite_master
+            WHERE type = 'index' AND name = 'idx_password_reset_user'
+            """
+        ).fetchone()
 
     assert tuple(note) == ("Existing note", None)
     assert tuple(document) == ("existing.txt", None)
     assert tuple(session) == ("Existing session", None)
     assert user_table is not None
     assert tuple(user) == ("Existing user", 0)
+    assert reset_token_columns == {
+        "id": "INTEGER",
+        "user_id": "INTEGER",
+        "token_hash": "TEXT",
+        "expires_at": "INTEGER",
+        "used_at": "INTEGER",
+        "created_at": "INTEGER",
+    }
+    assert reset_token_foreign_key["table"] == "users"
+    assert reset_token_foreign_key["from"] == "user_id"
+    assert reset_token_foreign_key["to"] == "id"
+    assert reset_token_foreign_key["on_delete"] == "CASCADE"
+    assert reset_token_index is not None
 
 
 def test_notes_crud_and_tag_deduplication(client):
@@ -1027,3 +1059,215 @@ def test_cookie_auth_logout_password_change_and_account_deletion(
             "SELECT COUNT(*) FROM notes WHERE title = ?",
             ("Carol Private Note",),
         ).fetchone()[0] == 0
+
+
+def test_email_helper_logs_when_smtp_is_unconfigured(monkeypatch, caplog):
+    monkeypatch.delenv("SMTP_HOST", raising=False)
+    monkeypatch.delenv("SMTP_USER", raising=False)
+    monkeypatch.delenv("SMTP_PASSWORD", raising=False)
+    monkeypatch.setenv("PASSWORD_RESET_DEV_LOG", "true")
+
+    with patch.object(app_email.smtplib, "SMTP") as smtp:
+        app_email.send_password_reset_email(
+            "owner@example.com", "https://example.com/reset/token"
+        )
+
+    assert "[DEV EMAIL]" in caplog.text
+    assert "owner@example.com" in caplog.text
+    assert "valid for 30 minutes, single use" in caplog.text
+    smtp.assert_not_called()
+
+
+def test_email_helper_sends_with_starttls_and_custom_sender(monkeypatch):
+    monkeypatch.setenv("SMTP_HOST", "smtp.example.com")
+    monkeypatch.setenv("SMTP_USER", "smtp-user@example.com")
+    monkeypatch.setenv("SMTP_PASSWORD", "smtp-password")
+    monkeypatch.setenv("SMTP_PORT", "587")
+    monkeypatch.setenv("SMTP_FROM", "BrainSpace <noreply@example.com>")
+
+    with patch.object(app_email.smtplib, "SMTP") as smtp:
+        server = smtp.return_value.__enter__.return_value
+        app_email.send_password_changed_email("owner@example.com")
+
+    smtp.assert_called_once_with("smtp.example.com", 587, timeout=15)
+    server.starttls.assert_called_once_with()
+    server.login.assert_called_once_with("smtp-user@example.com", "smtp-password")
+    message = server.send_message.call_args.args[0]
+    assert message["From"] == "BrainSpace <noreply@example.com>"
+    assert message["To"] == "owner@example.com"
+    assert message["Subject"] == "Your BrainSpace AI password was changed"
+    assert "all previous sessions were signed out" in message.get_content()
+
+
+def test_email_helper_uses_ssl_on_port_465(monkeypatch):
+    monkeypatch.setenv("SMTP_HOST", "smtp.example.com")
+    monkeypatch.setenv("SMTP_USER", "smtp-user@example.com")
+    monkeypatch.setenv("SMTP_PASSWORD", "smtp-password")
+    monkeypatch.setenv("SMTP_PORT", "465")
+
+    with patch.object(app_email.smtplib, "SMTP_SSL") as smtp_ssl:
+        server = smtp_ssl.return_value.__enter__.return_value
+        app_email.send_password_reset_email(
+            "owner@example.com", "https://example.com/reset/token", 45
+        )
+
+    smtp_ssl.assert_called_once_with("smtp.example.com", 465, timeout=15)
+    server.login.assert_called_once_with("smtp-user@example.com", "smtp-password")
+    message = server.send_message.call_args.args[0]
+    assert "valid for 45 minutes, single use" in message.get_content()
+
+
+def request_password_reset(client, monkeypatch, email, host="attacker.example"):
+    sent_emails = []
+    monkeypatch.setenv("APP_BASE_URL", "https://brainspace.example")
+    monkeypatch.setattr(
+        app_main,
+        "send_password_changed_email",
+        lambda _email: None,
+    )
+    monkeypatch.setattr(
+        app_main,
+        "send_password_reset_email",
+        lambda *args: sent_emails.append(args),
+    )
+    response = client.post(
+        "/api/auth/forgot-password",
+        json={"email": email},
+        headers={"Host": host},
+    )
+    assert response.status_code == 200, response.text
+    if not sent_emails:
+        return response, None
+
+    reset_email, reset_url, _expire_minutes = sent_emails[0]
+    assert reset_email == email.lower()
+    assert reset_url.startswith("https://brainspace.example/?reset_token=")
+    token = parse_qs(urlsplit(reset_url).query)["reset_token"][0]
+    return response, token
+
+
+def test_forgot_password_is_generic_and_uses_configured_base_url(
+    unauthenticated_client, monkeypatch
+):
+    register_user(
+        unauthenticated_client,
+        "Test Owner",
+        "owner@example.com",
+    )
+
+    known_response, token = request_password_reset(
+        unauthenticated_client,
+        monkeypatch,
+        "owner@example.com",
+    )
+    unknown_response, unknown_token = request_password_reset(
+        unauthenticated_client,
+        monkeypatch,
+        "nobody@example.com",
+    )
+
+    assert known_response.json() == unknown_response.json()
+    assert token
+    assert unknown_token is None
+    assert "reset_token" not in known_response.text
+    assert "brainspace.example" not in known_response.text
+    assert "attacker.example" not in known_response.text
+
+
+def test_reset_password_revokes_existing_jwt_and_clears_cookie(
+    unauthenticated_client, monkeypatch
+):
+    user, headers = register_user(
+        unauthenticated_client,
+        "Test Owner",
+        "owner@example.com",
+    )
+    _, token = request_password_reset(
+        unauthenticated_client,
+        monkeypatch,
+        user["email"],
+    )
+    token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    with closing(app_db.get_connection()) as conn:
+        stored_hash = conn.execute(
+            "SELECT token_hash FROM password_reset_tokens"
+        ).fetchone()["token_hash"]
+    assert stored_hash == token_hash
+    assert stored_hash != token
+
+    response = unauthenticated_client.post(
+        "/api/auth/reset-password",
+        json={"token": token, "new_password": "reset-password-456"},
+    )
+
+    assert response.status_code == 200, response.text
+    assert "access_token" not in response.json()
+    assert "token" not in response.json()
+    assert "brainspace_session" not in unauthenticated_client.cookies
+    assert unauthenticated_client.get(
+        "/api/auth/me", headers=headers
+    ).status_code == 401
+    assert unauthenticated_client.get("/api/auth/me").status_code == 401
+    assert unauthenticated_client.post(
+        "/api/auth/login",
+        json={"email": user["email"], "password": "reset-password-456"},
+    ).status_code == 200
+
+
+def test_reset_password_rejects_reused_token(unauthenticated_client, monkeypatch):
+    _, headers = register_user(
+        unauthenticated_client,
+        "Test Owner",
+        "owner@example.com",
+    )
+    _, token = request_password_reset(
+        unauthenticated_client,
+        monkeypatch,
+        "owner@example.com",
+    )
+    payload = {"token": token, "new_password": "reset-password-456"}
+
+    assert unauthenticated_client.post(
+        "/api/auth/reset-password", json=payload
+    ).status_code == 200
+    reused = unauthenticated_client.post(
+        "/api/auth/reset-password", json=payload
+    )
+
+    assert reused.status_code == 400
+    assert "Invalid or expired" in reused.json()["detail"]
+    assert unauthenticated_client.get(
+        "/api/auth/me", headers=headers
+    ).status_code == 401
+
+
+def test_reset_password_rejects_expired_token(unauthenticated_client, monkeypatch):
+    register_user(
+        unauthenticated_client,
+        "Test Owner",
+        "owner@example.com",
+    )
+    _, token = request_password_reset(
+        unauthenticated_client,
+        monkeypatch,
+        "owner@example.com",
+    )
+    token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    with closing(app_db.get_connection()) as conn:
+        conn.execute(
+            """
+            UPDATE password_reset_tokens
+            SET expires_at = 0
+            WHERE token_hash = ?
+            """,
+            (token_hash,),
+        )
+        conn.commit()
+
+    response = unauthenticated_client.post(
+        "/api/auth/reset-password",
+        json={"token": token, "new_password": "reset-password-456"},
+    )
+
+    assert response.status_code == 400
+    assert "Invalid or expired" in response.json()["detail"]

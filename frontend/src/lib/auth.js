@@ -49,3 +49,48 @@ export async function authFetch(url, options = {}) {
   }
   return response
 }
+
+async function readResponseData(response) {
+  const text = await response.text()
+  if (!text) return {}
+
+  try {
+    const data = JSON.parse(text)
+    return data && typeof data === 'object' ? data : { detail: text }
+  } catch {
+    return { detail: text }
+  }
+}
+
+export async function changePasswordRequest({
+  currentPassword,
+  newPassword,
+}) {
+  const response = await authFetch('/api/auth/change-password', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      current_password: currentPassword,
+      new_password: newPassword,
+    }),
+  })
+  const data = await readResponseData(response)
+  if (!response.ok) {
+    throw new Error(data.detail || 'Could not update password.')
+  }
+  return data
+}
+
+export async function deleteAccountRequest(password) {
+  const response = await authFetch('/api/auth/account', {
+    method: 'DELETE',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ password }),
+  })
+  const data = await readResponseData(response)
+  if (!response.ok) {
+    throw new Error(data.detail || 'Could not delete account.')
+  }
+  clearLegacyToken()
+  return data
+}

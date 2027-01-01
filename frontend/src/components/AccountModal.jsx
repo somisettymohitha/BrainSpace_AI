@@ -9,19 +9,10 @@ import {
   Trash2,
   X,
 } from 'lucide-react'
-import { authFetch, clearLegacyToken } from '../lib/auth'
-
-async function readResponseData(response) {
-  const text = await response.text()
-  if (!text) return {}
-
-  try {
-    const data = JSON.parse(text)
-    return data && typeof data === 'object' ? data : { detail: text }
-  } catch {
-    return { detail: text }
-  }
-}
+import {
+  changePasswordRequest,
+  deleteAccountRequest,
+} from '../lib/auth'
 
 export default function AccountModal({ user, onClose, onAccountDeleted }) {
   const [currentPassword, setCurrentPassword] = useState('')
@@ -40,16 +31,7 @@ export default function AccountModal({ user, onClose, onAccountDeleted }) {
     setPwLoading(true)
     setPwStatus(null)
     try {
-      const res = await authFetch('/api/auth/change-password', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          current_password: currentPassword,
-          new_password: newPassword,
-        }),
-      })
-      const data = await readResponseData(res)
-      if (!res.ok) throw new Error(data.detail || 'Could not update password.')
+      await changePasswordRequest({ currentPassword, newPassword })
       setCurrentPassword('')
       setNewPassword('')
       setPwStatus({
@@ -75,14 +57,7 @@ export default function AccountModal({ user, onClose, onAccountDeleted }) {
     setDelLoading(true)
     setDelError('')
     try {
-      const res = await authFetch('/api/auth/account', {
-        method: 'DELETE',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ password: deletePassword }),
-      })
-      const data = await readResponseData(res)
-      if (!res.ok) throw new Error(data.detail || 'Could not delete account.')
-      clearLegacyToken()
+      await deleteAccountRequest(deletePassword)
       onAccountDeleted()
     } catch (err) {
       setDelError(err.message || 'Could not delete account.')

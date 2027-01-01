@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { useLayoutEffect, useMemo, useState } from 'react'
 import {
   ArrowRight,
   BookOpen,
@@ -18,6 +18,37 @@ import {
   User,
 } from 'lucide-react'
 import { apiUrl, clearLegacyToken } from '../lib/auth'
+
+async function postAuthRequest(endpoint, body, fallback) {
+  const response = await fetch(apiUrl(endpoint), {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Requested-With': 'BrainSpace',
+    },
+    credentials: 'include',
+    body: JSON.stringify(body),
+  })
+
+  const raw = await response.text()
+  let data = {}
+  if (raw) {
+    try {
+      data = JSON.parse(raw)
+    } catch {
+      data = {}
+    }
+  }
+
+  if (!response.ok) {
+    throw new Error(
+      data.detail ||
+        raw ||
+        `${fallback} (HTTP ${response.status}). Check that FastAPI is running on port 8000.`
+    )
+  }
+  return data
+}
 
 const PREVIEW_TABS = [
   { id: 'chat', label: 'RAG Chat', icon: MessageSquare },
@@ -56,22 +87,44 @@ function getPasswordStrength(password) {
 }
 
 export default function AuthScreen({ onAuthenticated }) {
-  const [mode, setMode] = useState('register')
+  const [resetToken, setResetToken] = useState(
+    () => new URLSearchParams(window.location.search).get('reset_token') || ''
+  )
+  const [mode, setMode] = useState(() =>
+    new URLSearchParams(window.location.search).get('reset_token')
+      ? 'reset'
+      : 'register'
+  )
   const [name, setName] = useState('')
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
+  const [confirmPassword, setConfirmPassword] = useState('')
   const [showPassword, setShowPassword] = useState(false)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
+  const [successMessage, setSuccessMessage] = useState('')
   const [activePreview, setActivePreview] = useState('chat')
   const [cardFlipped, setCardFlipped] = useState(false)
 
   const isRegister = mode === 'register'
+  const isLogin = mode === 'login'
   const strength = useMemo(() => getPasswordStrength(password), [password])
+
+  useLayoutEffect(() => {
+    if (!resetToken) return
+    const url = new URL(window.location.href)
+    url.searchParams.delete('reset_token')
+    window.history.replaceState(
+      window.history.state,
+      '',
+      `${url.pathname}${url.search}${url.hash}`
+    )
+  }, [resetToken])
 
   const switchMode = (nextMode) => {
     setMode(nextMode)
     setError('')
+    setSuccessMessage('')
   }
 
   const handleSubmit = async (e) => {
@@ -85,33 +138,11 @@ export default function AuthScreen({ onAuthenticated }) {
         ? { name: name.trim(), email: email.trim(), password }
         : { email: email.trim(), password }
 
-      const res = await fetch(apiUrl(endpoint), {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Requested-With': 'BrainSpace',
-        },
-        credentials: 'include',
-        body: JSON.stringify(body),
-      })
-
-      const raw = await res.text()
-      let data = {}
-      if (raw) {
-        try {
-          data = JSON.parse(raw)
-        } catch {
-          data = {}
-        }
-      }
-
-      if (!res.ok) {
-        throw new Error(
-          data.detail ||
-            raw ||
-            `Request failed (HTTP ${res.status}). Check that FastAPI is running on port 8000.`
-        )
-      }
+      const data = await postAuthRequest(
+        endpoint,
+        body,
+        isRegister ? 'Registration failed' : 'Sign in failed'
+      )
 
       if (!data.user) {
         throw new Error('Server returned an unexpected response.')
@@ -121,6 +152,60 @@ export default function AuthScreen({ onAuthenticated }) {
       onAuthenticated(data.user)
     } catch (err) {
       setError(err.message || 'Authentication failed.')
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  const handleForgotPassword = async (event) => {
+    event.preventDefault()
+    setLoading(true)
+    setError('')
+    setSuccessMessage('')
+    try {
+      const data = await postAuthRequest(
+        '/api/auth/forgot-password',
+        { email: email.trim() },
+        'Could not request a password reset'
+      )
+      setSuccessMessage(data.message)
+    } catch (err) {
+      setError(err.message || 'Could not request a password reset.')
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  const handleResetPassword = async (event) => {
+    event.preventDefault()
+    setError('')
+    setSuccessMessage('')
+    if (password.length < 8) {
+      setError('New password must be at least 8 characters.')
+      return
+    }
+    if (password !== confirmPassword) {
+      setError('New passwords do not match.')
+      return
+    }
+    if (!resetToken) {
+      setError('This reset link is invalid or expired. Request a new one.')
+      return
+    }
+    setLoading(true)
+    try {
+      const data = await postAuthRequest(
+        '/api/auth/reset-password',
+        { token: resetToken, new_password: password },
+        'Could not reset password'
+      )
+      setResetToken('')
+      setPassword('')
+      setConfirmPassword('')
+      setMode('login')
+      setSuccessMessage(data.message)
+    } catch (err) {
+      setError(err.message || 'Could not reset password.')
     } finally {
       setLoading(false)
     }
@@ -381,43 +466,64 @@ export default function AuthScreen({ onAuthenticated }) {
             {/* Heading */}
             <div className="space-y-1.5">
               <h2 className="text-2xl font-semibold tracking-tight text-white">
-                {isRegister ? 'Create your account' : 'Welcome back'}
+                {mode === 'forgot'
+                  ? 'Reset your password'
+                  : mode === 'reset'
+                    ? 'Set a new password'
+                    : isRegister
+                      ? 'Create your account'
+                      : 'Welcome back'}
               </h2>
               <p className="text-xs text-slate-400">
-                {isRegister
-                  ? 'Start organizing notes, indexing PDFs, and quizzing yourself.'
-                  : 'Sign in to access your saved notes, documents, and chats.'}
+                {mode === 'forgot'
+                  ? 'Enter your email and we will send a reset link if an account exists.'
+                  : mode === 'reset'
+                    ? 'Choose a new password for your BrainSpace AI account.'
+                    : isRegister
+                      ? 'Start organizing notes, indexing PDFs, and quizzing yourself.'
+                      : 'Sign in to access your saved notes, documents, and chats.'}
               </p>
             </div>
 
             {/* Segmented mode switch */}
-            <div className="grid grid-cols-2 rounded-xl border border-white/10 bg-slate-900/70 p-1">
-              <button
-                type="button"
-                onClick={() => switchMode('login')}
-                className={`rounded-lg py-2 text-xs font-medium cursor-pointer transition ${
-                  !isRegister
-                    ? 'bg-indigo-600 text-white shadow-sm'
-                    : 'text-slate-400 hover:text-white'
-                }`}
-              >
-                Sign In
-              </button>
-              <button
-                type="button"
-                onClick={() => switchMode('register')}
-                className={`rounded-lg py-2 text-xs font-medium cursor-pointer transition ${
-                  isRegister
-                    ? 'bg-indigo-600 text-white shadow-sm'
-                    : 'text-slate-400 hover:text-white'
-                }`}
-              >
-                Create Account
-              </button>
-            </div>
+            {(isRegister || isLogin) && (
+              <div className="grid grid-cols-2 rounded-xl border border-white/10 bg-slate-900/70 p-1">
+                <button
+                  type="button"
+                  onClick={() => switchMode('login')}
+                  className={`rounded-lg py-2 text-xs font-medium cursor-pointer transition ${
+                    isLogin
+                      ? 'bg-indigo-600 text-white shadow-sm'
+                      : 'text-slate-400 hover:text-white'
+                  }`}
+                >
+                  Sign In
+                </button>
+                <button
+                  type="button"
+                  onClick={() => switchMode('register')}
+                  className={`rounded-lg py-2 text-xs font-medium cursor-pointer transition ${
+                    isRegister
+                      ? 'bg-indigo-600 text-white shadow-sm'
+                      : 'text-slate-400 hover:text-white'
+                  }`}
+                >
+                  Create Account
+                </button>
+              </div>
+            )}
 
             {/* Form */}
-            <form onSubmit={handleSubmit} className="space-y-4">
+            <form
+              onSubmit={
+                mode === 'forgot'
+                  ? handleForgotPassword
+                  : mode === 'reset'
+                    ? handleResetPassword
+                    : handleSubmit
+              }
+              className="space-y-4"
+            >
               {isRegister && (
                 <label className="block space-y-1.5">
                   <span className="text-xs font-medium text-slate-300">
@@ -438,25 +544,28 @@ export default function AuthScreen({ onAuthenticated }) {
                 </label>
               )}
 
-              <label className="block space-y-1.5">
-                <span className="text-xs font-medium text-slate-300">
-                  Email Address
-                </span>
-                <div className="relative">
-                  <Mail className="w-4 h-4 text-slate-500 absolute left-3.5 top-3" />
-                  <input
-                    type="email"
-                    required
-                    autoComplete="email"
-                    value={email}
-                    onChange={(e) => setEmail(e.target.value)}
-                    placeholder="you@example.com"
-                    className="w-full rounded-xl border border-white/10 bg-slate-900/80 pl-10 pr-3.5 py-2.5 text-sm text-white placeholder:text-slate-500 focus:border-indigo-400/70 focus:ring-2 focus:ring-indigo-500/20 focus:outline-none transition"
-                  />
-                </div>
-              </label>
+              {(isRegister || isLogin || mode === 'forgot') && (
+                <label className="block space-y-1.5">
+                  <span className="text-xs font-medium text-slate-300">
+                    Email Address
+                  </span>
+                  <div className="relative">
+                    <Mail className="w-4 h-4 text-slate-500 absolute left-3.5 top-3" />
+                    <input
+                      type="email"
+                      required
+                      autoComplete="email"
+                      value={email}
+                      onChange={(e) => setEmail(e.target.value)}
+                      placeholder="you@example.com"
+                      className="w-full rounded-xl border border-white/10 bg-slate-900/80 pl-10 pr-3.5 py-2.5 text-sm text-white placeholder:text-slate-500 focus:border-indigo-400/70 focus:ring-2 focus:ring-indigo-500/20 focus:outline-none transition"
+                    />
+                  </div>
+                </label>
+              )}
 
-              <div className="space-y-2">
+              {(isRegister || isLogin) && (
+                <div className="space-y-2">
                 <label className="block space-y-1.5">
                   <span className="text-xs font-medium text-slate-300">
                     Password
@@ -535,8 +644,65 @@ export default function AuthScreen({ onAuthenticated }) {
                     </div>
                   </div>
                 )}
-              </div>
+                  {isLogin && (
+                    <div className="text-right">
+                      <button
+                        type="button"
+                        onClick={() => switchMode('forgot')}
+                        className="text-xs font-medium text-indigo-300 transition hover:text-indigo-200 hover:underline"
+                      >
+                        Forgot password?
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
 
+              {mode === 'reset' && (
+                <>
+                  <label className="block space-y-1.5">
+                    <span className="text-xs font-medium text-slate-300">
+                      New Password
+                    </span>
+                    <input
+                      type="password"
+                      required
+                      minLength={8}
+                      maxLength={128}
+                      autoComplete="new-password"
+                      value={password}
+                      onChange={(e) => setPassword(e.target.value)}
+                      placeholder="At least 8 characters"
+                      className="w-full rounded-xl border border-white/10 bg-slate-900/80 px-3.5 py-2.5 text-sm text-white placeholder:text-slate-500 focus:border-indigo-400/70 focus:ring-2 focus:ring-indigo-500/20 focus:outline-none transition"
+                    />
+                  </label>
+                  <label className="block space-y-1.5">
+                    <span className="text-xs font-medium text-slate-300">
+                      Confirm New Password
+                    </span>
+                    <input
+                      type="password"
+                      required
+                      minLength={8}
+                      maxLength={128}
+                      autoComplete="new-password"
+                      value={confirmPassword}
+                      onChange={(e) => setConfirmPassword(e.target.value)}
+                      placeholder="Enter the new password again"
+                      className="w-full rounded-xl border border-white/10 bg-slate-900/80 px-3.5 py-2.5 text-sm text-white placeholder:text-slate-500 focus:border-indigo-400/70 focus:ring-2 focus:ring-indigo-500/20 focus:outline-none transition"
+                    />
+                  </label>
+                </>
+              )}
+
+              {successMessage && (
+                <div
+                  role="status"
+                  className="rounded-xl border border-emerald-500/35 bg-emerald-500/10 px-3.5 py-2.5 text-xs text-emerald-200 leading-relaxed"
+                >
+                  {successMessage}
+                </div>
+              )}
               {error && (
                 <div
                   role="alert"
@@ -559,7 +725,15 @@ export default function AuthScreen({ onAuthenticated }) {
                   <Loader2 className="w-4 h-4 animate-spin" />
                 ) : (
                   <>
-                    <span>{isRegister ? 'Create Account' : 'Sign In'}</span>
+                    <span>
+                      {mode === 'forgot'
+                        ? 'Send Reset Link'
+                        : mode === 'reset'
+                          ? 'Set New Password'
+                          : isRegister
+                            ? 'Create Account'
+                            : 'Sign In'}
+                    </span>
                     <ArrowRight className="w-4 h-4 transition-transform group-hover:translate-x-0.5" />
                   </>
                 )}
@@ -567,16 +741,34 @@ export default function AuthScreen({ onAuthenticated }) {
             </form>
 
             {/* Footer switch link */}
-            <p className="text-center text-xs text-slate-400">
-              {isRegister ? 'Already have an account? ' : 'New to BrainSpace AI? '}
-              <button
-                type="button"
-                onClick={() => switchMode(isRegister ? 'login' : 'register')}
-                className="font-medium text-indigo-300 hover:text-indigo-200 underline-offset-4 hover:underline cursor-pointer transition"
-              >
-                {isRegister ? 'Sign in' : 'Create one'}
-              </button>
-            </p>
+            {mode === 'register' || mode === 'login' ? (
+              <p className="text-center text-xs text-slate-400">
+                {isRegister
+                  ? 'Already have an account? '
+                  : 'New to BrainSpace AI? '}
+                <button
+                  type="button"
+                  onClick={() => switchMode(isRegister ? 'login' : 'register')}
+                  className="font-medium text-indigo-300 hover:text-indigo-200 underline-offset-4 hover:underline cursor-pointer transition"
+                >
+                  {isRegister ? 'Sign in' : 'Create one'}
+                </button>
+              </p>
+            ) : (
+              <p className="text-center text-xs text-slate-400">
+                Remember your password?{' '}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setResetToken('')
+                    switchMode('login')
+                  }}
+                  className="font-medium text-indigo-300 hover:text-indigo-200 underline-offset-4 hover:underline cursor-pointer transition"
+                >
+                  Back to Sign In
+                </button>
+              </p>
+            )}
           </div>
         </section>
       </div>

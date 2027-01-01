@@ -10,7 +10,11 @@ import {
 } from 'lucide-react'
 import { authFetch } from '../lib/auth'
 
-export default function DocumentUploader({ onNoteCreated, onAskDocument }) {
+export default function DocumentUploader({
+  onNoteCreated,
+  onAskDocument,
+  confirmBeforeDelete = true,
+}) {
   const [documents, setDocuments] = useState([])
   const [isDragging, setIsDragging] = useState(false)
   const [uploading, setUploading] = useState(false)
@@ -84,6 +88,13 @@ export default function DocumentUploader({ onNoteCreated, onAskDocument }) {
   }
 
   const handleDelete = async (id, filename) => {
+    if (
+      confirmBeforeDelete &&
+      !window.confirm(`Delete "${filename}"? This cannot be undone.`)
+    ) {
+      return
+    }
+
     try {
       const res = await authFetch(`/api/documents/${id}`, { method: 'DELETE' })
       if (!res.ok) throw new Error('Could not delete document.')

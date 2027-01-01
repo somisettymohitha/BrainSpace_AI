@@ -9,6 +9,8 @@ services:
       CORS_ORIGINS: http://localhost:8080,http://127.0.0.1:8080
       COOKIE_SECURE: "false"
       COOKIE_SAMESITE: lax
+      APP_BASE_URL: http://localhost:8080
+      PASSWORD_RESET_DEV_LOG: "true"
     ports:
       - "8000:8000"
     volumes:

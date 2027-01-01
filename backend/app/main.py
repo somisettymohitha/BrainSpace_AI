@@ -1,16 +1,32 @@
 from contextlib import asynccontextmanager, closing
 from datetime import datetime
+import hashlib
+import hmac
 import json
+import logging
 import math
 import os
 from pathlib import Path
 import re
+import secrets
 import sqlite3
+import time
 from typing import Literal, Optional
+from urllib.parse import urlencode, urlsplit
 
-from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, UploadFile
+from fastapi import (
+    BackgroundTasks,
+    Depends,
+    FastAPI,
+    File,
+    HTTPException,
+    Query,
+    Request,
+    Response,
+    UploadFile,
+)
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import Response, StreamingResponse
+from fastapi.responses import StreamingResponse
 from dotenv import load_dotenv
 from pydantic import BaseModel, Field
 
@@ -42,7 +58,12 @@ from .database import (
     row_to_session,
     serialize_embedding,
 )
+from .email_service import (
+    send_password_changed_email,
+    send_password_reset_email,
+)
 from .auth import (
+    EMAIL_RE,
     check_auth_rate_limit,
     clear_auth_cookie,
     create_access_token,
@@ -56,6 +77,12 @@ from .auth import (
 
 
 load_dotenv(ENV_PATH)
+
+logger = logging.getLogger(__name__)
+PASSWORD_RESET_EXPIRE_MINUTES = 30
+PASSWORD_RESET_MESSAGE = (
+    "If an account exists for that email, a password reset link has been sent."
+)
 
 
 def now_str() -> str:
@@ -188,6 +215,15 @@ class LoginRequest(BaseModel):
     password: str = Field(..., min_length=1, max_length=128)
 
 
+class ForgotPasswordRequest(BaseModel):
+    email: str = Field(..., min_length=5, max_length=254)
+
+
+class ResetPasswordRequest(BaseModel):
+    token: str = Field(..., min_length=1, max_length=256)
+    new_password: str = Field(..., min_length=8, max_length=128)
+
+
 class ChangePasswordRequest(BaseModel):
     current_password: str = Field(..., min_length=1, max_length=128)
     new_password: str = Field(..., min_length=8, max_length=128)
@@ -195,6 +231,31 @@ class ChangePasswordRequest(BaseModel):
 
 class DeleteAccountRequest(BaseModel):
     password: str = Field(..., min_length=1, max_length=128)
+
+
+def get_password_reset_base_url() -> Optional[str]:
+    configured = os.getenv("APP_BASE_URL", "").strip()
+    if not configured:
+        logger.error(
+            "APP_BASE_URL is not configured; password reset emails cannot be sent."
+        )
+        return None
+
+    parsed = urlsplit(configured)
+    if (
+        parsed.scheme not in {"http", "https"}
+        or not parsed.netloc
+        or parsed.username
+        or parsed.password
+        or parsed.query
+        or parsed.fragment
+    ):
+        logger.error(
+            "APP_BASE_URL must be an absolute HTTP(S) URL without credentials, "
+            "query, or fragment."
+        )
+        return None
+    return configured.rstrip("/")
 
 
 @app.get("/")
@@ -300,6 +361,150 @@ def login_user(payload: LoginRequest, request: Request, response: Response):
         "access_token": token,
         "token_type": "bearer",
         "user": user,
+    }
+
+
+@app.post("/api/auth/forgot-password")
+def forgot_password(
+    payload: ForgotPasswordRequest,
+    request: Request,
+    background_tasks: BackgroundTasks,
+):
+    check_auth_rate_limit(request, "forgot-password", payload.email)
+    email = payload.email.strip().lower()
+    base_url = get_password_reset_base_url()
+    if not base_url or not EMAIL_RE.fullmatch(email):
+        return {"message": PASSWORD_RESET_MESSAGE}
+
+    now = int(time.time())
+    with closing(get_connection()) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        user = conn.execute(
+            "SELECT id, email FROM users WHERE email = ?",
+            (email,),
+        ).fetchone()
+        if user is not None:
+            conn.execute(
+                """
+                UPDATE password_reset_tokens
+                SET used_at = ?
+                WHERE user_id = ? AND used_at IS NULL
+                """,
+                (now, user["id"]),
+            )
+            token = secrets.token_urlsafe(32)
+            token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+            expires_at = now + PASSWORD_RESET_EXPIRE_MINUTES * 60
+            conn.execute(
+                """
+                INSERT INTO password_reset_tokens
+                    (user_id, token_hash, expires_at, created_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                (user["id"], token_hash, expires_at, now),
+            )
+        conn.commit()
+
+    if user is not None:
+        reset_url = f"{base_url}/?{urlencode({'reset_token': token})}"
+        background_tasks.add_task(
+            send_password_reset_email,
+            user["email"],
+            reset_url,
+            PASSWORD_RESET_EXPIRE_MINUTES,
+        )
+    return {"message": PASSWORD_RESET_MESSAGE}
+
+
+@app.post("/api/auth/reset-password")
+def reset_password(
+    payload: ResetPasswordRequest,
+    request: Request,
+    response: Response,
+    background_tasks: BackgroundTasks,
+):
+    check_auth_rate_limit(request, "reset-password")
+    token_hash = hashlib.sha256(payload.token.encode("utf-8")).hexdigest()
+    now = int(time.time())
+
+    with closing(get_connection()) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        reset_token = conn.execute(
+            """
+            SELECT id, user_id, token_hash
+            FROM password_reset_tokens
+            WHERE token_hash = ?
+            """,
+            (token_hash,),
+        ).fetchone()
+        if reset_token is None or not hmac.compare_digest(
+            reset_token["token_hash"], token_hash
+        ):
+            conn.rollback()
+            raise HTTPException(
+                status_code=400,
+                detail="Invalid or expired password reset token.",
+            )
+
+        consumed = conn.execute(
+            """
+            UPDATE password_reset_tokens
+            SET used_at = ?
+            WHERE id = ? AND used_at IS NULL AND expires_at > ?
+            """,
+            (now, reset_token["id"], now),
+        )
+        if consumed.rowcount != 1:
+            conn.rollback()
+            raise HTTPException(
+                status_code=400,
+                detail="Invalid or expired password reset token.",
+            )
+
+        user = conn.execute(
+            """
+            SELECT email, COALESCE(token_version, 0) AS token_version
+            FROM users WHERE id = ?
+            """,
+            (reset_token["user_id"],),
+        ).fetchone()
+        if user is None:
+            conn.rollback()
+            raise HTTPException(
+                status_code=400,
+                detail="Invalid or expired password reset token.",
+            )
+
+        conn.execute(
+            """
+            UPDATE password_reset_tokens
+            SET used_at = ?
+            WHERE user_id = ? AND used_at IS NULL
+            """,
+            (now, reset_token["user_id"]),
+        )
+        new_password_hash = hash_password(payload.new_password)
+        new_version = int(user["token_version"]) + 1
+        updated_user = conn.execute(
+            """
+            UPDATE users
+            SET password_hash = ?, token_version = ?
+            WHERE id = ?
+            """,
+            (new_password_hash, new_version, reset_token["user_id"]),
+        )
+        if updated_user.rowcount != 1:
+            conn.rollback()
+            raise HTTPException(
+                status_code=400,
+                detail="Invalid or expired password reset token.",
+            )
+        conn.commit()
+
+    clear_auth_cookie(response)
+    background_tasks.add_task(send_password_changed_email, user["email"])
+    return {
+        "message": "Your password has been reset. Please sign in with your new password."
     }
 
 

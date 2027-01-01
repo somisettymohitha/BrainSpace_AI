@@ -237,6 +237,19 @@ def init_db() -> None:
             )
             """
         )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS password_reset_tokens (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                token_hash TEXT NOT NULL UNIQUE,
+                expires_at INTEGER NOT NULL,
+                used_at INTEGER,
+                created_at INTEGER NOT NULL,
+                FOREIGN KEY (user_id) REFERENCES users (id) ON DELETE CASCADE
+            )
+            """
+        )
 
         # Safe in-place migration for existing brainspace.db files
         ensure_column(conn, "notes", "embedding", "TEXT")
@@ -269,6 +282,10 @@ def init_db() -> None:
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_chat_sessions_user_id "
             "ON chat_sessions(user_id)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_password_reset_user "
+            "ON password_reset_tokens (user_id)"
         )
 
         count = conn.execute("SELECT COUNT(*) FROM notes").fetchone()[0]
